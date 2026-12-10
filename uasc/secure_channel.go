@@ -339,7 +339,66 @@ func (s *SecureChannel) getActiveChannelInstance() (*channelInstance, error) {
 	if s.activeInstance == nil {
 		return nil, errors.Errorf("sechan: secure channel not open.")
 	}
+	// A server sends under the old token until the client uses the renewed
+	// one or the old one expires (OPC 10000-6 §6.7.4).
+	if s.kind == server && s.activeInstance.expired(s.timeNow()) {
+		list := s.instances[s.activeInstance.secureChannelID]
+		if n := len(list); n > 0 && list[n-1] != s.activeInstance {
+			s.switchToLocked(list[n-1])
+		}
+	}
 	return s.activeInstance, nil
+}
+
+// isOpen reports whether the channel has issued or received its first
+// security token.
+func (s *SecureChannel) isOpen() bool {
+	s.instancesMu.Lock()
+	defer s.instancesMu.Unlock()
+	return s.activeInstance != nil
+}
+
+// switchToLocked makes inst, a renewed token of this server channel, the one
+// that secures outgoing messages, and forgets the tokens issued before it.
+// instancesMu must be held.
+func (s *SecureChannel) switchToLocked(inst *channelInstance) {
+	list := s.instances[inst.secureChannelID]
+	for i, it := range list {
+		if it == inst {
+			s.instances[inst.secureChannelID] = list[i:]
+			break
+		}
+	}
+	debug.Printf("uasc %d: now sending under token %d", s.c.ID(), inst.securityTokenID)
+	s.activeInstance = inst
+}
+
+// lockSendInstance returns the instance that secures the next message a
+// server channel sends, with the instance's lock and sendMu held, in that
+// order. When instance is nil it is the active instance, read again once
+// sendMu is held: a message secured by the old token must not reach the
+// wire after one secured by the renewed token, because a client may stop
+// accepting the old token at the first message under the new one
+// (OPC 10000-6 §6.7.4).
+func (s *SecureChannel) lockSendInstance(instance *channelInstance) (*channelInstance, error) {
+	if instance != nil {
+		instance.Lock()
+		s.sendMu.Lock()
+		return instance, nil
+	}
+	for {
+		active, err := s.getActiveChannelInstance()
+		if err != nil {
+			return nil, err
+		}
+		active.Lock()
+		s.sendMu.Lock()
+		if current, err := s.getActiveChannelInstance(); err == nil && current == active {
+			return active, nil
+		}
+		s.sendMu.Unlock()
+		active.Unlock()
+	}
 }
 
 func (s *SecureChannel) dispatcher() {
@@ -661,6 +720,13 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 			return nil, errors.Errorf("sechan: invalid state. openingInstance is nil.")
 		}
 
+		// A renewal keeps the SecurityPolicy the channel was opened with.
+		// The instance that decodes the request has keys only for that
+		// policy, and the tokens in use were derived under it.
+		if s.kind == server && s.isOpen() && m.SecurityPolicyURI != s.cfg.SecurityPolicyURI {
+			return nil, ua.StatusBadSecurityPolicyRejected
+		}
+
 		s.cfg.SecurityPolicyURI = m.SecurityPolicyURI
 		if m.SecurityPolicyURI != ua.SecurityPolicyURINone {
 			s.cfg.RemoteCertificate = m.AsymmetricSecurityHeader.SenderCertificate
@@ -724,6 +790,10 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 func (s *SecureChannel) verifyAndDecrypt(m *MessageChunk, b []byte, instance *channelInstance) ([]byte, error) {
 	if instance != nil {
 		return instance.verifyAndDecrypt(m, b)
+	}
+
+	if s.kind == server && m.SymmetricSecurityHeader != nil {
+		return s.serverVerifyAndDecrypt(m, b)
 	}
 
 	instances := s.getInstancesBySecureChannelID(m.MessageHeader.SecureChannelID)
@@ -999,6 +1069,52 @@ func (s *SecureChannel) handleOpenSecureChannelResponse(resp *ua.OpenSecureChann
 	return
 }
 
+// serverVerifyAndDecrypt verifies a symmetric chunk a client sent, with the
+// keys of the token named in its security header. During a renewal the client
+// may still send under the old token (OPC 10000-6 §6.7.4); the first chunk
+// that verifies under the renewed token makes it the token for outgoing
+// messages too, and the older tokens are forgotten.
+func (s *SecureChannel) serverVerifyAndDecrypt(m *MessageChunk, b []byte) ([]byte, error) {
+	s.instancesMu.Lock()
+	var inst *channelInstance
+	for _, it := range s.instances[m.MessageHeader.SecureChannelID] {
+		if it.securityTokenID == m.SymmetricSecurityHeader.TokenID {
+			inst = it
+		}
+	}
+	if inst == nil && s.cfg.SecurityPolicyURI == ua.SecurityPolicyURINone {
+		// Without security there are no keys to choose, so a TokenId the
+		// channel does not hold is accepted.
+		inst = s.activeInstance
+	}
+	s.instancesMu.Unlock()
+	if inst == nil {
+		return nil, ua.StatusBadSecureChannelTokenUnknown
+	}
+
+	b, err := inst.verifyAndDecrypt(m, b)
+	if err != nil {
+		return nil, err
+	}
+
+	s.instancesMu.Lock()
+	if inst != s.activeInstance {
+		for _, it := range s.instances[inst.secureChannelID] {
+			if it == s.activeInstance {
+				// inst comes after the active token: the client has
+				// switched to the renewed one.
+				s.switchToLocked(inst)
+				break
+			}
+			if it == inst {
+				break // a chunk still under an older token
+			}
+		}
+	}
+	s.instancesMu.Unlock()
+	return b, nil
+}
+
 func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Request) error {
 	debug.Printf("handleOpenSecureChannelRequest: Got OPN Request\n")
 
@@ -1061,9 +1177,14 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		return err
 	}
 
+	// openingInstance is never the active instance: after each issue or
+	// renewal it is replaced by a fresh instance for the next token, so
+	// decoding a renewal request does not touch the keys in use.
 	instance := s.openingInstance
 	instance.algo = algo
 	instance.sc.requestID = req.RequestHeader.RequestHandle // todo(fs): is this correct?
+	instance.createdAt = s.timeNow()
+	instance.revisedLifetime = time.Duration(req.RequestedLifetime) * time.Millisecond
 
 	nonce := make([]byte, instance.algo.NonceLength())
 	if _, err := rand.Read(nonce); err != nil {
@@ -1081,7 +1202,7 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		SecurityToken: &ua.ChannelSecurityToken{
 			ChannelID:       instance.secureChannelID,
 			TokenID:         instance.securityTokenID,
-			CreatedAt:       s.timeNow(),
+			CreatedAt:       instance.createdAt,
 			RevisedLifetime: req.RequestedLifetime,
 		},
 		ServerNonce: nonce,
@@ -1106,8 +1227,16 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		s.instances[instance.secureChannelID],
 		instance,
 	)
-	s.activeInstance = instance
+	// The first token secures outgoing messages at once. A renewed token
+	// takes over when the client first uses it or the old one expires
+	// (OPC 10000-6 §6.7.4); see serverVerifyAndDecrypt and
+	// getActiveChannelInstance.
+	if s.activeInstance == nil {
+		s.activeInstance = instance
+	}
 	s.instancesMu.Unlock()
+
+	s.openingInstance = instance.nextTokenInstance()
 
 	return nil
 }
@@ -1172,8 +1301,8 @@ func (s *SecureChannel) scheduleExpiration(instance *channelInstance) {
 	// found under. Only the expiring instance itself is dropped, compared
 	// by identity rather than by token id: a renewal must issue a new
 	// token (OPC 10000-4 §5.5.2, OPC 10000-6 §6.7.2.3), but a server that
-	// reuses the TokenId, as gopcua's own server does, would otherwise
-	// lose the renewed token together with the expired one.
+	// reuses the TokenId would otherwise lose the renewed token together
+	// with the expired one.
 	oldInstances := s.instances[instance.secureChannelID]
 
 	s.instances[instance.secureChannelID] = []*channelInstance{}
@@ -1438,22 +1567,14 @@ func (s *SecureChannel) SendMsgWithContext(ctx context.Context, instance *channe
 		return errors.Errorf("uasc: unknown service %T. Did you call register?", resp)
 	}
 
-	var err error
-	if instance == nil {
-		instance, err = s.getActiveChannelInstance()
-		if err != nil {
-			return err
-		}
-	}
-
-	// we need to get a lock on the sequence number so we are sure to send them in the correct order.
-	instance.Lock()
-	defer instance.Unlock()
-
 	// Hold the channel's send lock from drawing the message's first
 	// SequenceNumber until its last chunk is on the wire, so chunks reach
 	// the connection in the order their numbers were assigned (see sendMu).
-	s.sendMu.Lock()
+	instance, err := s.lockSendInstance(instance)
+	if err != nil {
+		return err
+	}
+	defer instance.Unlock()
 	defer s.sendMu.Unlock()
 
 	m := instance.newMessage(resp, typeID, reqID)
@@ -1470,20 +1591,14 @@ func (s *SecureChannel) sendResponseWithContext(ctx context.Context, instance *c
 		return errors.Errorf("uasc: unknown service %T. Did you call register?", resp)
 	}
 
-	var err error
-	if instance == nil {
-		instance, err = s.getActiveChannelInstance()
-		if err != nil {
-			return err
-		}
-	}
-	instance.Lock()
-	defer instance.Unlock()
-
 	// Hold the channel's send lock from drawing the message's first
 	// SequenceNumber until its last chunk is on the wire, so chunks reach
 	// the connection in the order their numbers were assigned (see sendMu).
-	s.sendMu.Lock()
+	instance, err := s.lockSendInstance(instance)
+	if err != nil {
+		return err
+	}
+	defer instance.Unlock()
 	defer s.sendMu.Unlock()
 
 	m := instance.newMessage(resp, typeID, reqID)

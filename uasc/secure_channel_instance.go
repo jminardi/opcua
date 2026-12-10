@@ -48,6 +48,22 @@ func newChannelInstance(sc *SecureChannel) *channelInstance {
 	}
 }
 
+// nextTokenInstance returns the instance that the next token renewal on
+// this server channel fills in: the same SecureChannelId and the next
+// TokenId, which is unique within the channel (OPC 10000-4 §5.6.2.2).
+func (c *channelInstance) nextTokenInstance() *channelInstance {
+	n := newChannelInstance(c.sc)
+	n.secureChannelID = c.secureChannelID
+	n.securityTokenID = c.securityTokenID + 1
+	return n
+}
+
+// expired reports whether the instance's token lifetime has passed. An
+// instance with no lifetime never expires.
+func (c *channelInstance) expired(now time.Time) bool {
+	return c.revisedLifetime > 0 && now.After(c.createdAt.Add(c.revisedLifetime))
+}
+
 func (c *channelInstance) nextSequenceNumber() uint32 {
 	// sc.sendMu must be held
 	return c.sc.nextSequenceNumber()
@@ -183,6 +199,11 @@ func (c *channelInstance) signAndEncrypt(m *Message, b []byte) ([]byte, error) {
 		return b, nil
 	}
 
+	// An instance has no keys until an OpenSecureChannel message sets them.
+	if c.algo == nil {
+		return nil, ua.StatusBadSecurityChecksFailed
+	}
+
 	isAsymmetric := m.MessageHeader.AsymmetricSecurityHeader != nil
 
 	var headerLength int
@@ -261,6 +282,11 @@ func (c *channelInstance) verifyAndDecrypt(m *MessageChunk, r []byte) ([]byte, e
 	if c.sc.cfg.SecurityMode == ua.MessageSecurityModeNone &&
 		(c.sc.cfg.SecurityPolicyURI == ua.SecurityPolicyURINone || !isAsymmetric) {
 		return m.Data, nil
+	}
+
+	// An instance has no keys until an OpenSecureChannel message sets them.
+	if c.algo == nil {
+		return nil, ua.StatusBadSecurityChecksFailed
 	}
 
 	headerLength := 12

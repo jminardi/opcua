@@ -10,8 +10,8 @@ properties of the server's own call graph: the re-entrancy of its
 notification path and the locking around its namespaces. The fourth
 row keeps both halves real for the other reason: what it scores is the
 pair's survival of the secure channel's token renewals, and the
-answer that decides it — the in-tree server hands each renewal the
-same TokenId again — is the real server's own, so a scripted peer put
+answer that decides it — how the in-tree server hands the channel from
+each token to the next — is the real server's own, so a scripted peer put
 in its place would score the script, the very thing the opening
 sentence forbids. Item 3's reading here is therefore the
 shared fixture in `harness.go`, which brings up the server, the

@@ -28,12 +28,13 @@
 // several; ../securechannel's rows score the client's single-token
 // obligations against a scripted peer, where this row runs both real
 // halves, because the regression it exists to catch lives in the
-// meeting: gopcua's server answers each renewal with the same TokenId
-// (uasc/secure_channel.go:867, the response carries the token id
-// the channel was created with, and a renewal does not change it), and
-// whether the client's own expiry of the old token then takes the
-// renewed one with it is a question no scripted peer answers - the
-// answer is the real server's, and only a run against it can hear it.
+// meeting: gopcua's server issues a new TokenId for each renewal and
+// answers under the old token until the client sends under the new one
+// (serverVerifyAndDecrypt in uasc/secure_channel.go), the client
+// expires each old token on its own timer, and whether every request
+// sent across that hand-over is answered is a question no scripted
+// peer answers - the answer is the real server's, and only a run
+// against it can hear it.
 // The suite had no such row: nothing ran a real gopcua client against a
 // real gopcua server through a renewal and an expiry, which is how a
 // fix that passed every other row and every unit test could still break

@@ -54,7 +54,7 @@ func TestScheduleExpirationKeyedByChannelID(t *testing.T) {
 
 // TestScheduleExpirationKeepsRenewalWithSameTokenID verifies that expiring
 // an instance removes only that instance, not every instance sharing its
-// token id. gopcua's own server answers every renewal with the same TokenId,
+// token id. A server may answer a renewal with the TokenId it issued before,
 // so the renewed instance must stay in the channel's bucket when the old one
 // expires.
 func TestScheduleExpirationKeepsRenewalWithSameTokenID(t *testing.T) {
