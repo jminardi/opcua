@@ -201,6 +201,11 @@ type Conn struct {
 	id  uint32
 	ack *Acknowledge
 
+	// hel is the client's Hello, kept on server connections. Its
+	// MaxMessageSize and MaxChunkCount limit every response the server sends
+	// (OPC 10000-6 §7.1.2.3). It is nil on client connections.
+	hel *Hello
+
 	closeOnce sync.Once
 }
 
@@ -232,6 +237,26 @@ func (c *Conn) MaxMessageSize() uint32 {
 
 func (c *Conn) MaxChunkCount() uint32 {
 	return c.ack.MaxChunkCount
+}
+
+// PeerMaxMessageSize returns the largest response message, in bytes of
+// unencrypted message body, that the client accepts according to its Hello.
+// Zero means no limit. It is always zero on client connections.
+func (c *Conn) PeerMaxMessageSize() uint32 {
+	if c.hel == nil {
+		return 0
+	}
+	return c.hel.MaxMessageSize
+}
+
+// PeerMaxChunkCount returns the largest number of chunks in a response
+// message that the client accepts according to its Hello. Zero means no
+// limit. It is always zero on client connections.
+func (c *Conn) PeerMaxChunkCount() uint32 {
+	if c.hel == nil {
+		return 0
+	}
+	return c.hel.MaxChunkCount
 }
 
 func (c *Conn) Close() (err error) {
@@ -396,6 +421,7 @@ func (c *Conn) srvhandshake(endpoint string) error {
 			return err
 		}
 		debug.Printf("uacp %d: recv %#v", c.id, hel)
+		c.hel = hel
 		return nil
 
 	case "RHEF":

@@ -1374,11 +1374,9 @@ func (s *SecureChannel) writeMessageChunks(ctx context.Context, instance *channe
 	// full logical message up front, then stream each chunk in sequence while the
 	// caller holds the channel-instance lock.
 	//
-	// TODO: enforce the negotiated MaxMessageSize / MaxChunkCount here and abort
-	// with Bad_ResponseTooLarge instead of writing an over-limit chunk stream.
-	// These limits are already enforced on the receive path (see the chunk-count
-	// and message-size checks in Receive) but not on send (OPC UA Part 6 §6.7.2;
-	// cf. open62541 adjustCheckMessageLimitsSym, .NET MessageLimitsExceeded).
+	// Server responses are checked against the client's MaxMessageSize and
+	// MaxChunkCount before they get here (checkResponseLimits). Requests a
+	// client sends are not checked against the server's limits.
 	chunks, err := m.EncodeChunks(instance.maxBodySize)
 	if err != nil {
 		return 0, err
@@ -1477,8 +1475,19 @@ func (s *SecureChannel) sendResponseWithContext(ctx context.Context, instance *c
 			return err
 		}
 	}
+	body, err := encodeBody(ua.NewFourByteExpandedNodeID(0, typeID), resp)
+	if err != nil {
+		return err
+	}
+
 	instance.Lock()
 	defer instance.Unlock()
+
+	// Check the client's limits before newMessage draws a SequenceNumber, so
+	// that a refused response leaves no gap in the sequence.
+	if err := s.checkResponseLimits(instance, len(body)); err != nil {
+		return err
+	}
 
 	// Hold the channel's send lock from drawing the message's first
 	// SequenceNumber until its last chunk is on the wire, so chunks reach
@@ -1487,10 +1496,31 @@ func (s *SecureChannel) sendResponseWithContext(ctx context.Context, instance *c
 	defer s.sendMu.Unlock()
 
 	m := instance.newMessage(resp, typeID, reqID)
+	m.body = body
 	if _, err := s.writeMessageChunks(ctx, instance, reqID, m, resp); err != nil {
 		return err
 	}
 
+	return nil
+}
+
+// checkResponseLimits returns ua.StatusBadResponseTooLarge when a response
+// with an encoded body of n bytes exceeds the MaxMessageSize or the
+// MaxChunkCount of the client's Hello (OPC 10000-6 §7.1.2.3). The size is
+// that of the unencrypted message body, and zero means the client set no
+// limit. Nothing has been written when it returns, so the caller can answer
+// the request with a smaller response or a ServiceFault on the same channel.
+func (s *SecureChannel) checkResponseLimits(instance *channelInstance, n int) error {
+	if max := s.c.PeerMaxMessageSize(); max > 0 && uint64(n) > uint64(max) {
+		debug.Printf("uasc %d: response of %d bytes exceeds the client's MaxMessageSize %d", s.c.ID(), n, max)
+		return ua.StatusBadResponseTooLarge
+	}
+	if max := s.c.PeerMaxChunkCount(); max > 0 {
+		if chunks := chunkCount(uint64(n), instance.maxBodySize); chunks > uint64(max) {
+			debug.Printf("uasc %d: response of %d chunks exceeds the client's MaxChunkCount %d", s.c.ID(), chunks, max)
+			return ua.StatusBadResponseTooLarge
+		}
+	}
 	return nil
 }
 

@@ -91,6 +91,28 @@ type Message struct {
 	*MessageHeader
 	TypeID  *ua.ExpandedNodeID
 	Service interface{}
+
+	// body, when set, is TypeID and Service already encoded, and
+	// EncodeChunks uses it instead of encoding them again.
+	body []byte
+}
+
+// encodeBody returns the encoded TypeID and Service. This is the unencrypted
+// message body, which a peer's MaxMessageSize limits.
+func encodeBody(typeID *ua.ExpandedNodeID, service interface{}) ([]byte, error) {
+	b := ua.NewBuffer(nil)
+	b.WriteStruct(typeID)
+	b.WriteStruct(service)
+	return b.Bytes(), b.Error()
+}
+
+// chunkCount returns the number of chunks EncodeChunks splits a body of n
+// bytes into.
+func chunkCount(n uint64, maxBodySize uint32) uint64 {
+	if maxBodySize == 0 {
+		maxBodySize = 1 << 12
+	}
+	return n/uint64(maxBodySize) + 1
 }
 
 func (m *Message) Decode(b []byte) (int, error) {
@@ -122,13 +144,14 @@ func (m *Message) Encode() ([]byte, error) {
 }
 
 func (m *Message) EncodeChunks(maxBodySize uint32) ([][]byte, error) {
-	dataBody := ua.NewBuffer(nil)
-	dataBody.WriteStruct(m.TypeID)
-	dataBody.WriteStruct(m.Service)
-
-	if dataBody.Error() != nil {
-		return nil, dataBody.Error()
+	body := m.body
+	if body == nil {
+		var err error
+		if body, err = encodeBody(m.TypeID, m.Service); err != nil {
+			return nil, err
+		}
 	}
+	dataBody := ua.NewBuffer(body)
 
 	// todo(fs): sometimes maxBodySize == 0 probably we get an invalid channel instance
 	// todo(fs): log this and investigate
@@ -137,7 +160,7 @@ func (m *Message) EncodeChunks(maxBodySize uint32) ([][]byte, error) {
 		maxBodySize = 1 << 12
 	}
 
-	nrChunks := uint32(dataBody.Len())/(maxBodySize) + 1
+	nrChunks := uint32(chunkCount(uint64(dataBody.Len()), maxBodySize))
 	chunks := make([][]byte, nrChunks)
 
 	switch m.Header.MessageType {

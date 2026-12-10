@@ -6,6 +6,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/gopcua/opcua/id"
@@ -134,6 +135,18 @@ func (s *Server) handleService(ctx context.Context, sc *uasc.SecureChannel, reqI
 	}
 
 	err = sc.SendResponseWithContext(ctx, reqID, resp)
+	if errors.Is(err, ua.StatusBadResponseTooLarge) {
+		// Nothing was written. The request is answered with a ServiceFault,
+		// which leaves the secure channel open (OPC 10000-6 §7.1.2.3).
+		if s.cfg.logger != nil {
+			s.cfg.logger.Warn("%T exceeds the client's message limits; sending Bad_ResponseTooLarge", resp)
+		}
+		var handle uint32
+		if h := resp.Header(); h != nil {
+			handle = h.RequestHandle
+		}
+		err = sc.SendResponseWithContext(ctx, reqID, &ua.ServiceFault{ResponseHeader: responseHeader(handle, ua.StatusBadResponseTooLarge)})
+	}
 	if err != nil {
 		if s.cfg.logger != nil {
 			s.cfg.logger.Warn("Error sending response: %s\n", err)

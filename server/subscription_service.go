@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"time"
@@ -409,7 +410,9 @@ func (s *Subscription) Update(req *ua.ModifySubscriptionRequest) {
 
 // DefaultMaxNotificationsPerPublish is the largest number of notifications
 // the server puts in one publish response. It applies when the client sets
-// no limit, which it does with zero, or a larger one.
+// no limit, which it does with zero, or a larger one. It bounds the work of
+// encoding one response; the client's message limits can lower the number
+// further for a single response.
 const DefaultMaxNotificationsPerPublish = 10000
 
 // revisedMaxNotifications returns the number of notifications per publish
@@ -536,9 +539,10 @@ func (s *Subscription) run() {
 	//
 	// In L0 and L2, If we get to the lifetime count without a publish request, we'll kill the subscription.
 	//
-	// One publish response carries at most MaxNotificationsPerPublish notifications. The notifications that do
-	// not fit stay queued, the response sets MoreNotifications, and the loop skips L0: the next publish request
-	// is answered without waiting for the publishing interval (Part 4 §5.14.1.2).
+	// One publish response carries at most MaxNotificationsPerPublish notifications, and fewer when that many
+	// would exceed the client's message limits. The notifications that do not fit stay queued, the response
+	// sets MoreNotifications, and the loop skips L0: the next publish request is answered without waiting for
+	// the publishing interval (Part 4 §5.14.1.2).
 
 	// notifications collected for the next publish responses. A notification
 	// only leaves the queue after a response that carries it was sent: if
@@ -634,25 +638,59 @@ func (s *Subscription) run() {
 		//delete(s.SeqNums, a.SequenceNumber)
 		//}
 
-		// Send the first queued notifications, as many as one response may carry.
-		batch := publishQueue.Peek(int(revisedMaxNotifications(s.MaxNotificationsPerPublish)))
-		more := publishQueue.Len() > len(batch)
-		if err := s.channelFor(pubreq).SendResponseWithContext(context.Background(), pubreq.ID, s.dataChangeResponse(pubreq, batch, more)); err != nil {
-			// The channel of this publish request is gone (the client reconnected
-			// or went away). Keep the notifications and their sequence number for
-			// the next publish request, so the client sees no gap; the
-			// subscription only expires via the lifetime counter.
-			s.rollbackSequenceID()
-			if s.srv.srv.cfg.logger != nil {
-				s.srv.srv.cfg.logger.Warn("problem sending publish response for subscription #%d: %v", s.ID, err)
+		// Send as many queued notifications as fit. A response that exceeds the client's message limits is
+		// refused before anything is written, so the batch is halved and sent again with the same publish
+		// request and sequence number.
+		n := int(revisedMaxNotifications(s.MaxNotificationsPerPublish))
+		for {
+			batch := publishQueue.Peek(n)
+			more := publishQueue.Len() > len(batch)
+			err := s.channelFor(pubreq).SendResponseWithContext(context.Background(), pubreq.ID, s.dataChangeResponse(pubreq, batch, more))
+			if errors.Is(err, ua.StatusBadResponseTooLarge) && len(batch) > 1 {
+				n = len(batch) / 2
+				continue
 			}
-			continue
+			if errors.Is(err, ua.StatusBadResponseTooLarge) {
+				// One notification alone exceeds the client's limits. It can never be delivered, so it is
+				// dropped and this request is answered with the notifications that follow it, or with a
+				// keep-alive when there are none.
+				if s.srv.srv.cfg.logger != nil {
+					s.srv.srv.cfg.logger.Warn("subscription #%d: the notification for client handle %d exceeds the client's message limits; dropped",
+						s.ID, batch[0].ClientHandle)
+				}
+				publishQueue.Drop(1)
+				if publishQueue.Len() > 0 {
+					n = int(revisedMaxNotifications(s.MaxNotificationsPerPublish))
+					continue
+				}
+				// No notification message was sent, so its sequence number is not used.
+				s.rollbackSequenceID()
+				moreNotifications = false
+				if err := s.keepalive(pubreq); err != nil {
+					if s.srv.srv.cfg.logger != nil {
+						s.srv.srv.cfg.logger.Warn("problem sending keepalive to subscription #%d: %v", s.ID, err)
+					}
+				}
+				break
+			}
+			if err != nil {
+				// The channel of this publish request is gone (the client reconnected
+				// or went away). Keep the notifications and their sequence number for
+				// the next publish request, so the client sees no gap; the
+				// subscription only expires via the lifetime counter.
+				s.rollbackSequenceID()
+				if s.srv.srv.cfg.logger != nil {
+					s.srv.srv.cfg.logger.Warn("problem sending publish response for subscription #%d: %v", s.ID, err)
+				}
+				break
+			}
+			if s.srv.srv.cfg.logger != nil {
+				s.srv.srv.cfg.logger.Debug("Published %d items OK for %d, %d still queued", len(batch), s.ID, publishQueue.Len()-len(batch))
+			}
+			publishQueue.Drop(len(batch))
+			moreNotifications = more
+			break
 		}
-		if s.srv.srv.cfg.logger != nil {
-			s.srv.srv.cfg.logger.Debug("Published %d items OK for %d, %d still queued", len(batch), s.ID, publishQueue.Len()-len(batch))
-		}
-		publishQueue.Drop(len(batch))
-		moreNotifications = more
 		// wait till we've got a publish request.
 	}
 }
