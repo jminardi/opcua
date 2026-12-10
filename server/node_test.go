@@ -86,3 +86,75 @@ func TestNamespaceAttributeMissingNodeClassReturnsBadAttributeIDInvalid(t *testi
 		require.Equal(t, ua.StatusBadAttributeIDInvalid, dv.Status)
 	})
 }
+
+// TestNodeTypeDefinition checks that a node's type definition comes from its
+// HasTypeDefinition reference or its node class, and never from its DataType
+// attribute.
+func TestNodeTypeDefinition(t *testing.T) {
+	t.Run("variable defaults to BaseDataVariableType", func(t *testing.T) {
+		n := NewNode(ua.NewStringNodeID(1, "v"), map[ua.AttributeID]*ua.DataValue{
+			ua.AttributeIDNodeClass: DataValueFromValue(uint32(ua.NodeClassVariable)),
+		}, nil, nil)
+		require.Equal(t, uint32(id.BaseDataVariableType), n.TypeDefinition().NodeID.IntID())
+	})
+
+	t.Run("object defaults to BaseObjectType", func(t *testing.T) {
+		n := NewNode(ua.NewStringNodeID(1, "o"), map[ua.AttributeID]*ua.DataValue{
+			ua.AttributeIDNodeClass: DataValueFromValue(uint32(ua.NodeClassObject)),
+		}, nil, nil)
+		require.Equal(t, uint32(id.BaseObjectType), n.TypeDefinition().NodeID.IntID())
+	})
+
+	t.Run("the DataType attribute is not the type definition", func(t *testing.T) {
+		n := NewNode(ua.NewStringNodeID(1, "v"), map[ua.AttributeID]*ua.DataValue{
+			ua.AttributeIDNodeClass: DataValueFromValue(uint32(ua.NodeClassVariable)),
+			ua.AttributeIDDataType:  DataValueFromValue(ua.NewNumericNodeID(0, id.Double)),
+		}, nil, nil)
+		require.Equal(t, uint32(id.BaseDataVariableType), n.TypeDefinition().NodeID.IntID())
+	})
+
+	t.Run("SetTypeDefinition wins and replaces", func(t *testing.T) {
+		n := NewNode(ua.NewStringNodeID(1, "f"), map[ua.AttributeID]*ua.DataValue{
+			ua.AttributeIDNodeClass: DataValueFromValue(uint32(ua.NodeClassObject)),
+		}, nil, nil)
+		n.SetTypeDefinition(ua.NewNumericExpandedNodeID(0, id.FolderType), "FolderType", ua.NodeClassObjectType)
+		require.Equal(t, uint32(id.FolderType), n.TypeDefinition().NodeID.IntID())
+
+		// Browse skips a reference with any of these nil.
+		require.Len(t, n.refs, 1)
+		require.NotNil(t, n.refs[0].BrowseName)
+		require.NotNil(t, n.refs[0].DisplayName)
+		require.NotNil(t, n.refs[0].TypeDefinition)
+
+		n.SetTypeDefinition(ua.NewNumericExpandedNodeID(0, id.BaseObjectType), "BaseObjectType", ua.NodeClassObjectType)
+		require.Len(t, n.refs, 1)
+		require.Equal(t, uint32(id.BaseObjectType), n.TypeDefinition().NodeID.IntID())
+	})
+}
+
+// TestBrowseTypeDefinitionIsNotTheDataType checks the TypeDefinition that
+// Browse returns for a Variable whose DataType attribute holds a data type.
+func TestBrowseTypeDefinitionIsNotTheDataType(t *testing.T) {
+	s := New()
+	ns := NewNodeNameSpace(s, "test")
+	parent := ns.Objects()
+
+	child := ns.AddNewVariableNode("temperature", float64(21.5))
+	require.NoError(t, child.SetAttribute(ua.AttributeIDDataType, DataValueFromValue(ua.NewNumericNodeID(0, id.Double))))
+	parent.AddRef(child, id.HasComponent, true)
+
+	folder := NewFolderNode(ua.NewStringNodeID(ns.ID(), "folder"), "folder")
+	folder.SetTypeDefinition(ua.NewNumericExpandedNodeID(0, id.FolderType), "FolderType", ua.NodeClassObjectType)
+	ns.AddNode(folder)
+	parent.AddRef(folder, id.HasComponent, true)
+
+	res := callBrowse(t, &ViewService{srv: s}, parent.ID(), 0)
+	require.Equal(t, ua.StatusGood, res.StatusCode)
+
+	got := map[string]uint32{}
+	for _, r := range res.References {
+		got[r.BrowseName.Name] = r.TypeDefinition.NodeID.IntID()
+	}
+	require.Equal(t, uint32(id.BaseDataVariableType), got["temperature"])
+	require.Equal(t, uint32(id.FolderType), got["folder"])
+}

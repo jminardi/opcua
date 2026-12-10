@@ -315,6 +315,68 @@ func (n *Node) NodeClass() ua.NodeClass {
 
 }
 
+// TypeDefinition returns the node's type definition for the TypeDefinition
+// field of a ReferenceDescription: the target of the node's forward
+// HasTypeDefinition reference, or a default for its node class when it has
+// none. Only Objects and Variables have a type definition; every other node
+// class returns a null NodeId.
+//
+// This is not the DataType attribute. TypeDefinition names a type node, such
+// as BaseDataVariableType or FolderType. DataType names a DataType node, such
+// as Double.
+func (n *Node) TypeDefinition() *ua.ExpandedNodeID {
+	if n == nil {
+		return ua.NewTwoByteExpandedNodeID(0)
+	}
+	for i := range n.refs {
+		r := n.refs[i]
+		if r.ReferenceTypeID == nil {
+			continue
+		}
+		if r.ReferenceTypeID.IntID() == id.HasTypeDefinition && r.IsForward {
+			return r.NodeID
+		}
+	}
+	switch n.NodeClass() {
+	case ua.NodeClassVariable:
+		return ua.NewNumericExpandedNodeID(0, id.BaseDataVariableType)
+	case ua.NodeClassObject:
+		return ua.NewNumericExpandedNodeID(0, id.BaseObjectType)
+	default:
+		return ua.NewTwoByteExpandedNodeID(0)
+	}
+}
+
+// SetTypeDefinition sets the node's HasTypeDefinition reference, replacing an
+// existing one. Use it to declare a more specific type than the node-class
+// default that TypeDefinition falls back to, such as FolderType for a folder.
+//
+// name and nc describe the type node that typedef identifies, for example
+// "FolderType" and NodeClassObjectType. Browse skips a reference whose
+// BrowseName, DisplayName or TypeDefinition is nil, so a reference built
+// without them is invisible to a client that follows HasTypeDefinition itself.
+func (n *Node) SetTypeDefinition(typedef *ua.ExpandedNodeID, name string, nc ua.NodeClass) {
+	ref := &ua.ReferenceDescription{
+		ReferenceTypeID: ua.NewNumericNodeID(0, id.HasTypeDefinition),
+		IsForward:       true,
+		NodeID:          typedef,
+		NodeClass:       nc,
+		BrowseName:      &ua.QualifiedName{Name: name},
+		DisplayName:     &ua.LocalizedText{EncodingMask: ua.LocalizedTextText, Text: name},
+		// A type node has no type definition. The field is non-nil so that
+		// Browse does not skip the reference.
+		TypeDefinition: ua.NewTwoByteExpandedNodeID(0),
+	}
+	for i := range n.refs {
+		r := n.refs[i]
+		if r.ReferenceTypeID != nil && r.ReferenceTypeID.IntID() == id.HasTypeDefinition && r.IsForward {
+			n.refs[i] = ref
+			return
+		}
+	}
+	n.refs = append(n.refs, ref)
+}
+
 func (n *Node) AddObject(o *Node) *Node {
 	nn := &Node{
 		id:   o.id,
@@ -362,7 +424,7 @@ func (n *Node) AddRef(o *Node, rt RefType, forward bool) {
 		BrowseName:      o.BrowseName(),
 		DisplayName:     o.DisplayName(),
 		NodeClass:       o.NodeClass(),
-		TypeDefinition:  o.DataType(),
+		TypeDefinition:  o.TypeDefinition(),
 	}
 	n.refs = append(n.refs, &ref)
 }
