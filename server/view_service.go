@@ -82,7 +82,9 @@ func (s *ViewService) Browse(sc *uasc.SecureChannel, r ua.Request, reqID uint32)
 		},
 		Results: make([]*ua.BrowseResult, len(req.NodesToBrowse)),
 
-		DiagnosticInfos: []*ua.DiagnosticInfo{{}},
+		// The list is empty or has one entry per result (OPC 10000-4
+		// §5.9.2.2). Strict decoders reject any other length.
+		DiagnosticInfos: []*ua.DiagnosticInfo{},
 	}
 
 	for i, br := range req.NodesToBrowse {

@@ -166,6 +166,35 @@ func TestBrowseWithContinuationCollectsAllRefsOnce(t *testing.T) {
 // TestBrowseNextReleaseContinuationPoints checks that releasing a continuation
 // point is acknowledged with no references and no further point (stateless, so
 // it is a no-op acknowledgement).
+// TestBrowseDiagnosticInfosEmptyOrOnePerResult checks the length of
+// diagnosticInfos for a Browse of one node and of several. OPC 10000-4
+// §5.9.2.2: "The size and order of the list matches the size and order of
+// the results response parameter. This list is empty if diagnostics
+// information was not requested in the request header or if no diagnostic
+// information was encountered in processing of the request."
+func TestBrowseDiagnosticInfosEmptyOrOnePerResult(t *testing.T) {
+	vs, parentID := browseTestServer(t, 3)
+
+	for _, n := range []int{1, 2, 33} {
+		descs := make([]*ua.BrowseDescription, n)
+		for i := range descs {
+			descs[i] = browseDesc(parentID)
+		}
+		resp, err := vs.Browse(nil, &ua.BrowseRequest{
+			RequestHeader: &ua.RequestHeader{},
+			NodesToBrowse: descs,
+		}, 0)
+		require.NoError(t, err)
+		br, ok := resp.(*ua.BrowseResponse)
+		require.True(t, ok, "expected *ua.BrowseResponse, got %T", resp)
+		require.Len(t, br.Results, n)
+		if len(br.DiagnosticInfos) != 0 {
+			require.Len(t, br.DiagnosticInfos, n,
+				"diagnosticInfos must be empty or have one entry per result")
+		}
+	}
+}
+
 func TestBrowseNextReleaseContinuationPoints(t *testing.T) {
 	vs, parentID := browseTestServer(t, 50)
 
