@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/gopcua/opcua/id"
@@ -157,4 +158,109 @@ func TestBrowseTypeDefinitionIsNotTheDataType(t *testing.T) {
 	}
 	require.Equal(t, uint32(id.BaseDataVariableType), got["temperature"])
 	require.Equal(t, uint32(id.FolderType), got["folder"])
+}
+
+// TestNodeAddRefIsBidirectionalAndIdempotent checks that AddRef gives the
+// target the inverse reference and that no reference is stored twice.
+func TestNodeAddRefIsBidirectionalAndIdempotent(t *testing.T) {
+	newNode := func(name string, nc ua.NodeClass) *Node {
+		return NewNode(ua.NewStringNodeID(1, name), Attributes{
+			ua.AttributeIDNodeClass:   DataValueFromValue(uint32(nc)),
+			ua.AttributeIDBrowseName:  DataValueFromValue(&ua.QualifiedName{Name: name}),
+			ua.AttributeIDDisplayName: DataValueFromValue(&ua.LocalizedText{Text: name}),
+		}, nil, nil)
+	}
+
+	count := func(n *Node, forward bool) int {
+		c := 0
+		for _, r := range n.refs {
+			if r.IsForward == forward {
+				c++
+			}
+		}
+		return c
+	}
+
+	t.Run("target gets the inverse reference", func(t *testing.T) {
+		parent, child := newNode("parent", ua.NodeClassObject), newNode("child", ua.NodeClassVariable)
+		parent.AddRef(child, id.HasComponent, true)
+
+		require.Equal(t, 1, count(parent, true), "parent keeps its forward reference")
+		require.Equal(t, 1, count(child, false), "child gains the inverse reference")
+		require.Equal(t, uint32(id.HasComponent), child.refs[0].ReferenceTypeID.IntID())
+		require.True(t, child.refs[0].NodeID.NodeID.Equal(parent.ID()))
+		// Browse skips a reference with any of these nil.
+		require.NotNil(t, child.refs[0].BrowseName)
+		require.NotNil(t, child.refs[0].DisplayName)
+		require.NotNil(t, child.refs[0].TypeDefinition)
+	})
+
+	t.Run("adding the same reference twice does not duplicate", func(t *testing.T) {
+		parent, child := newNode("parent", ua.NodeClassObject), newNode("child", ua.NodeClassVariable)
+		parent.AddRef(child, id.HasComponent, true)
+		parent.AddRef(child, id.HasComponent, true)
+		require.Len(t, parent.refs, 1)
+		require.Len(t, child.refs, 1)
+	})
+
+	t.Run("adding the reciprocal explicitly does not duplicate", func(t *testing.T) {
+		parent, child := newNode("parent", ua.NodeClassObject), newNode("child", ua.NodeClassVariable)
+		parent.AddRef(child, id.HasComponent, true)
+		child.AddRef(parent, id.HasComponent, false)
+		require.Len(t, parent.refs, 1)
+		require.Len(t, child.refs, 1)
+	})
+
+	t.Run("a reference set by other means is still found", func(t *testing.T) {
+		parent, child := newNode("parent", ua.NodeClassObject), newNode("child", ua.NodeClassVariable)
+		parent.AddRef(child, id.HasComponent, true)
+		parent.SetTypeDefinition(ua.NewNumericExpandedNodeID(0, id.FolderType), "FolderType", ua.NodeClassObjectType)
+		parent.AddRef(child, id.HasComponent, true)
+		require.Len(t, parent.refs, 2)
+		require.Len(t, child.refs, 1)
+	})
+}
+
+// TestBrowseInverseFindsParent checks that a Browse with BrowseDirection
+// Inverse on a node added with AddRef returns the node it was added to.
+func TestBrowseInverseFindsParent(t *testing.T) {
+	s := New()
+	ns := NewNodeNameSpace(s, "test")
+	parent := ns.Objects()
+	child := ns.AddNewVariableNode("temperature", float64(21.5))
+	parent.AddRef(child, id.HasComponent, true)
+
+	bd := browseDesc(child.ID())
+	bd.BrowseDirection = ua.BrowseDirectionInverse
+	res := ns.Browse(bd)
+	require.Equal(t, ua.StatusGood, res.StatusCode)
+	require.Len(t, res.References, 1)
+	require.False(t, res.References[0].IsForward)
+	require.True(t, res.References[0].NodeID.NodeID.Equal(parent.ID()))
+
+	// The forward browse of the parent lists the child once.
+	n := 0
+	for _, r := range callBrowse(t, &ViewService{srv: s}, parent.ID(), 0).References {
+		if r.NodeID.NodeID.Equal(child.ID()) {
+			n++
+		}
+	}
+	require.Equal(t, 1, n)
+}
+
+// TestImportedNodeSetHasNoDuplicateReferences checks the standard nodeset,
+// whose import adds both directions of a reference itself.
+func TestImportedNodeSetHasNoDuplicateReferences(t *testing.T) {
+	s := New()
+	ns0, ok := s.namespaces[0].(*NodeNameSpace)
+	require.True(t, ok)
+
+	for _, n := range ns0.m {
+		seen := make(map[string]bool, len(n.refs))
+		for _, r := range n.refs {
+			key := fmt.Sprintf("%s forward=%v to %s", r.ReferenceTypeID, r.IsForward, r.NodeID.NodeID)
+			require.Falsef(t, seen[key], "node %s holds reference %s twice", n.ID(), key)
+			seen[key] = true
+		}
+	}
 }

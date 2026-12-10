@@ -4,6 +4,7 @@ import (
 	"log"
 	"maps"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/gopcua/opcua/id"
@@ -71,10 +72,14 @@ type Node struct {
 	val  ValueFunc
 
 	ns NameSpace
+
+	// refKeys indexes refs by referenceKey for hasRef. Nil means it has not
+	// been built. Code that changes refs without updating it sets it to nil.
+	refKeys map[string]bool
 }
 
 func NewNode(id *ua.NodeID, attr Attributes, refs References, val ValueFunc) *Node {
-	n := &Node{id, attr, refs, val, nil}
+	n := &Node{id: id, attr: attr, refs: refs, val: val}
 	n.sanitize()
 	return n
 }
@@ -371,10 +376,12 @@ func (n *Node) SetTypeDefinition(typedef *ua.ExpandedNodeID, name string, nc ua.
 		r := n.refs[i]
 		if r.ReferenceTypeID != nil && r.ReferenceTypeID.IntID() == id.HasTypeDefinition && r.IsForward {
 			n.refs[i] = ref
+			n.refKeys = nil
 			return
 		}
 	}
 	n.refs = append(n.refs, ref)
+	n.refKeys = nil
 }
 
 func (n *Node) AddObject(o *Node) *Node {
@@ -388,6 +395,7 @@ func (n *Node) AddObject(o *Node) *Node {
 	}
 	nn.SetNodeClass(ua.NodeClassObject)
 	n.refs = append(n.refs, refs.Organizes(nn.id, nn.BrowseName().Name, nn.DisplayName().Text, nn.DataType()))
+	n.refKeys = nil
 	return n.ns.AddNode(nn)
 }
 
@@ -403,6 +411,7 @@ func (n *Node) AddVariable(o *Node) *Node {
 	}
 	nn.SetNodeClass(ua.NodeClassVariable)
 	n.refs = append(n.refs, refs.Organizes(nn.id, nn.BrowseName().Name, nn.DisplayName().Text, nn.DataType()))
+	n.refKeys = nil
 	return nn
 }
 
@@ -413,20 +422,72 @@ const (
 	RefTypeIDOrganizes    = id.Organizes
 )
 
+// referenceKey identifies a reference by its type, its direction and its
+// target. Two references with the same key are duplicates.
+func referenceKey(rt RefType, forward bool, target *ua.NodeID) string {
+	if forward {
+		return strconv.Itoa(int(rt)) + "+" + target.String()
+	}
+	return strconv.Itoa(int(rt)) + "-" + target.String()
+}
+
+// hasRef reports whether n already holds the reference. It answers from an
+// index of n.refs that is built on first use. Scanning n.refs instead makes
+// the import of the standard nodeset quadratic in the references per node.
+func (n *Node) hasRef(rt RefType, forward bool, target *ua.NodeID) bool {
+	if n.refKeys == nil {
+		n.refKeys = make(map[string]bool, len(n.refs))
+		for _, r := range n.refs {
+			if r == nil || r.ReferenceTypeID == nil || r.NodeID == nil {
+				continue
+			}
+			n.refKeys[referenceKey(RefType(r.ReferenceTypeID.IntID()), r.IsForward, r.NodeID.NodeID)] = true
+		}
+	}
+	return n.refKeys[referenceKey(rt, forward, target)]
+}
+
+// AddRef adds a reference from n to o and the matching inverse reference from
+// o to n. Adding a reference that is already present does nothing, in either
+// direction, so a caller that adds both directions itself gets each one once.
+//
+// The inverse is added for every reference type. For a symmetric type it is
+// redundant but not wrong, and the node graph does not record which types are
+// symmetric.
 func (n *Node) AddRef(o *Node, rt RefType, forward bool) {
 	//eoid := ua.NewNumericExpandedNodeID(o.ns.ID(), o.)
 	eoid := ua.NewExpandedNodeID(o.ID(), "", 0)
 
-	ref := ua.ReferenceDescription{
-		ReferenceTypeID: ua.NewNumericNodeID(0, uint32(rt)), //o.refs[0].ReferenceTypeID,
-		IsForward:       forward,
-		NodeID:          eoid,
-		BrowseName:      o.BrowseName(),
-		DisplayName:     o.DisplayName(),
-		NodeClass:       o.NodeClass(),
-		TypeDefinition:  o.TypeDefinition(),
+	if !n.hasRef(rt, forward, o.ID()) {
+		ref := ua.ReferenceDescription{
+			ReferenceTypeID: ua.NewNumericNodeID(0, uint32(rt)), //o.refs[0].ReferenceTypeID,
+			IsForward:       forward,
+			NodeID:          eoid,
+			BrowseName:      o.BrowseName(),
+			DisplayName:     o.DisplayName(),
+			NodeClass:       o.NodeClass(),
+			TypeDefinition:  o.TypeDefinition(),
+		}
+		n.refs = append(n.refs, &ref)
+		n.refKeys[referenceKey(rt, forward, o.ID())] = true
 	}
-	n.refs = append(n.refs, &ref)
+
+	// The target exposes the inverse so that a Browse with BrowseDirection
+	// Inverse or Both finds the source. Clients use it to resolve the parent
+	// of a node.
+	if !o.hasRef(rt, !forward, n.ID()) {
+		inverse := ua.ReferenceDescription{
+			ReferenceTypeID: ua.NewNumericNodeID(0, uint32(rt)),
+			IsForward:       !forward,
+			NodeID:          ua.NewExpandedNodeID(n.ID(), "", 0),
+			BrowseName:      n.BrowseName(),
+			DisplayName:     n.DisplayName(),
+			NodeClass:       n.NodeClass(),
+			TypeDefinition:  n.TypeDefinition(),
+		}
+		o.refs = append(o.refs, &inverse)
+		o.refKeys[referenceKey(rt, !forward, n.ID())] = true
+	}
 }
 
 // Access returns true if the node has the access level requested.
