@@ -207,9 +207,13 @@ func (as *NodeNameSpace) Root() *Node {
 }
 
 func (ns *NodeNameSpace) Browse(bd *ua.BrowseDescription) *ua.BrowseResult {
-	ns.mu.RLock()
-	defer ns.mu.RUnlock()
-
+	// Browse does not hold ns.mu. The lock guards the node map, and every
+	// lookup below takes it for the duration of the lookup: the browsed node,
+	// the target of each reference, and the subtypes of the requested
+	// reference type, which are in this namespace when it is namespace 0.
+	// sync.RWMutex blocks new readers once a writer waits, so a read lock
+	// held across those lookups deadlocks with an AddNode that arrives
+	// between two of them.
 	if ns.srv.cfg.logger != nil {
 		ns.srv.cfg.logger.Debug("BrowseRequest: id=%s mask=%08b\n", bd.NodeID, bd.ResultMask)
 	}
