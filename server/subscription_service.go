@@ -266,7 +266,29 @@ func (s *SubscriptionService) Republish(sc *uasc.SecureChannel, r ua.Request, re
 	if err != nil {
 		return nil, err
 	}
-	return serviceUnsupported(req.RequestHeader), nil
+
+	session := s.srv.Session(req.RequestHeader)
+	if session == nil {
+		// A token that names no session owns nothing: Bad_SessionIdInvalid.
+		return nil, ua.StatusBadSessionIDInvalid
+	}
+
+	s.Mu.Lock()
+	sub, ok := s.Subs[req.SubscriptionID]
+	s.Mu.Unlock()
+
+	// A subscription of another session is reported like one that does not
+	// exist, so that a client cannot probe for the ids of other sessions.
+	if !ok || sub.Session != session {
+		return nil, ua.StatusBadSubscriptionIDInvalid
+	}
+
+	// The server keeps no retransmission queue (AvailableSequenceNumbers is
+	// always empty), so no message is ever available to send again. Part 4,
+	// 5.14.6 defines Bad_MessageNotAvailable for that case, and a client that
+	// recovers a gap reads it as the end of the recovery. Any other status is
+	// a failed recovery to that client.
+	return nil, ua.StatusBadMessageNotAvailable
 }
 
 // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.7
