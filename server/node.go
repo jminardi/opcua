@@ -68,13 +68,19 @@ type Node struct {
 	id   *ua.NodeID
 	attr Attributes
 	refs References
-	val  ValueFunc
+
+	// The Value attribute comes from val while it is set and from written
+	// otherwise. A node is built with val. SetAttribute stores the value it
+	// is given in written and clears val, so that a node which is written
+	// often does not allocate a closure for every write.
+	val     ValueFunc
+	written *ua.DataValue
 
 	ns NameSpace
 }
 
 func NewNode(id *ua.NodeID, attr Attributes, refs References, val ValueFunc) *Node {
-	n := &Node{id, attr, refs, val, nil}
+	n := &Node{id: id, attr: attr, refs: refs, val: val}
 	n.sanitize()
 	return n
 }
@@ -175,23 +181,20 @@ func (n *Node) ID() *ua.NodeID {
 }
 
 func (n *Node) Value() *ua.DataValue {
-	if n.val == nil {
-		return nil
+	if n.val != nil {
+		return n.val()
 	}
-	return n.val()
+	return n.written
 }
 
 func (n *Node) Attribute(id ua.AttributeID) (*AttrValue, error) {
 	switch {
 	case id == ua.AttributeIDValue:
-		if n.val != nil {
-			val := n.val()
-			if val == nil {
-				return nil, ua.StatusBadAttributeIDInvalid
-			}
-			return NewAttrValue(val), nil
+		val := n.Value()
+		if val == nil {
+			return nil, ua.StatusBadAttributeIDInvalid
 		}
-		return nil, ua.StatusBadAttributeIDInvalid
+		return NewAttrValue(val), nil
 	case n.attr == nil:
 		return nil, ua.StatusBadAttributeIDInvalid
 	default:
@@ -209,9 +212,8 @@ func (n *Node) SetAttribute(id ua.AttributeID, val *ua.DataValue) error {
 
 		// TODO: probably need to do some type checking here.
 		// And some permissions tests
-		n.val = func() *ua.DataValue {
-			return val
-		}
+		n.val = nil
+		n.written = val
 	default:
 		n.attr[id] = val
 	}
@@ -331,10 +333,11 @@ func (n *Node) AddObject(o *Node) *Node {
 
 func (n *Node) AddVariable(o *Node) *Node {
 	nn := &Node{
-		id:   o.id,
-		attr: maps.Clone(o.attr),
-		refs: slices.Clone(o.refs),
-		val:  o.val,
+		id:      o.id,
+		attr:    maps.Clone(o.attr),
+		refs:    slices.Clone(o.refs),
+		val:     o.val,
+		written: o.written,
 	}
 	if n.attr == nil {
 		n.attr = Attributes{}

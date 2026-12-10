@@ -101,6 +101,11 @@ func (s *MonitoredItemService) ChangeNotification(n *ua.NodeID) {
 
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
+	// Every write to a node calls this, and building the node's string key
+	// allocates. With nothing monitored there is no item to look up.
+	if len(s.Nodes) == 0 {
+		return
+	}
 	items, ok := s.Nodes[n.String()]
 
 	if !ok {
