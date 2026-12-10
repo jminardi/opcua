@@ -51,12 +51,18 @@ func (s *SecureChannel) VerifySessionSignature(cert, nonce, signature []byte) er
 	if err != nil {
 		return err
 	}
-	err = enc.VerifySignature(append(s.cfg.Certificate, nonce...), signature)
-	if err != nil {
-		return err
-	}
 
-	return nil
+	// The peer signs the local certificate followed by the nonce. When the
+	// local certificate is a chain, the signature is checked against the
+	// leaf first and against the whole chain second (OPC 10000-4 §6.1.8).
+	local := s.cfg.Certificate
+	if leaf, err := uapolicy.ParseCertificate(local); err == nil && len(leaf.Raw) != len(local) {
+		data := append(append([]byte{}, leaf.Raw...), nonce...)
+		if enc.VerifySignature(data, signature) == nil {
+			return nil
+		}
+	}
+	return enc.VerifySignature(append(local, nonce...), signature)
 }
 
 // EncryptUserPassword issues a new signature for the client to send in ActivateSessionRequest
