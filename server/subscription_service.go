@@ -429,6 +429,23 @@ func (s *Subscription) Start() {
 
 }
 
+// ackResults returns the Results of a PublishResponse: one StatusCode for each
+// SubscriptionAcknowledgement of the request, in the request's order (Part 4,
+// 5.14.5).
+//
+// Every acknowledgement is answered Good. The server keeps no retransmission
+// queue, so it cannot tell a sequence number it sent from one it did not, and
+// the message a client acknowledges is already discarded, which is what the
+// acknowledgement asks for. Bad_SequenceNumberUnknown would report a failure
+// on every acknowledgement of a client that did what the service requires.
+func ackResults(req *ua.PublishRequest) []ua.StatusCode {
+	results := make([]ua.StatusCode, len(req.SubscriptionAcknowledgements))
+	for i := range results {
+		results[i] = ua.StatusOK
+	}
+	return results
+}
+
 func (s *Subscription) keepalive(pubreq PubReq) error {
 	eo := make([]*ua.ExtensionObject, 0)
 
@@ -451,7 +468,7 @@ func (s *Subscription) keepalive(pubreq PubReq) error {
 		MoreNotifications:        false,
 		NotificationMessage:      &msg,
 		AvailableSequenceNumbers: []uint32{}, // an empty array indicates taht we don't support retransmission of messages
-		Results:                  []ua.StatusCode{},
+		Results:                  ackResults(pubreq.Req),
 		DiagnosticInfos:          []*ua.DiagnosticInfo{},
 	}
 	return s.channelFor(pubreq).SendResponseWithContext(context.Background(), pubreq.ID, response)
@@ -615,7 +632,7 @@ func (s *Subscription) run() {
 			MoreNotifications:        false,
 			NotificationMessage:      &msg,
 			AvailableSequenceNumbers: []uint32{}, // an empty array indicates taht we don't support retransmission of messages
-			Results:                  []ua.StatusCode{},
+			Results:                  ackResults(pubreq.Req),
 			DiagnosticInfos:          []*ua.DiagnosticInfo{},
 		}
 		if err := s.channelFor(pubreq).SendResponseWithContext(context.Background(), pubreq.ID, response); err != nil {
