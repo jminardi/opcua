@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/gopcua/opcua/id"
@@ -226,4 +227,253 @@ func TestSuitableRefTypeWithoutSubtypes(t *testing.T) {
 		"exact reference type must always match")
 	require.False(t, suitableRefType(s, references, ua.NewNumericNodeID(0, id.HierarchicalReferences), false),
 		"other subtypes must not match when subtypes are excluded")
+}
+
+// translateTestServer builds this address space in a NodeNameSpace and returns
+// the ids of objects, folder and leaf:
+//
+//	objects -> folder -> leaf
+//	objects -> twin (a) -> shared
+//	objects -> twin (b) -> shared
+//
+// Every reference is a HasComponent reference, and each one has its inverse.
+// The two twin nodes have the same BrowseName.
+func translateTestServer(t *testing.T) (vs *ViewService, objects, folder, leaf *ua.NodeID) {
+	t.Helper()
+
+	s := New()
+	ns := NewNodeNameSpace(s, "test")
+	root := ns.Objects()
+
+	link := func(parent, child *Node) {
+		parent.AddRef(child, id.HasComponent, true)
+		child.AddRef(parent, id.HasComponent, false)
+	}
+	object := func(nodeID, name string) *Node {
+		n := NewNode(
+			ua.NewStringNodeID(ns.ID(), nodeID),
+			Attributes{
+				ua.AttributeIDNodeClass:   DataValueFromValue(uint32(ua.NodeClassObject)),
+				ua.AttributeIDBrowseName:  DataValueFromValue(&ua.QualifiedName{NamespaceIndex: ns.ID(), Name: name}),
+				ua.AttributeIDDisplayName: DataValueFromValue(&ua.LocalizedText{Text: name}),
+			},
+			nil,
+			nil,
+		)
+		ns.AddNode(n)
+		return n
+	}
+	variable := func(name string) *Node {
+		n := ns.AddNewVariableStringNode(name, int32(1))
+		require.NoError(t, n.SetAttribute(ua.AttributeIDBrowseName, DataValueFromValue(&ua.QualifiedName{NamespaceIndex: ns.ID(), Name: name})))
+		return n
+	}
+
+	folderNode := object("folder", "folder")
+	link(root, folderNode)
+	leafNode := variable("leaf")
+	link(folderNode, leafNode)
+
+	shared := variable("shared")
+	for _, nodeID := range []string{"twin-a", "twin-b"} {
+		twin := object(nodeID, "twin")
+		link(root, twin)
+		link(twin, shared)
+	}
+
+	return &ViewService{srv: s}, root.ID(), folderNode.ID(), leafNode.ID()
+}
+
+// pathElement returns a RelativePathElement that follows hierarchical
+// references forward to a target named name in namespace 1, which is the
+// namespace translateTestServer builds.
+func pathElement(name string) *ua.RelativePathElement {
+	return &ua.RelativePathElement{
+		ReferenceTypeID: ua.NewNumericNodeID(0, id.HierarchicalReferences),
+		IncludeSubtypes: true,
+		TargetName:      &ua.QualifiedName{NamespaceIndex: 1, Name: name},
+	}
+}
+
+func browsePathTo(start *ua.NodeID, names ...string) *ua.BrowsePath {
+	elems := make([]*ua.RelativePathElement, 0, len(names))
+	for _, name := range names {
+		elems = append(elems, pathElement(name))
+	}
+	return &ua.BrowsePath{StartingNode: start, RelativePath: &ua.RelativePath{Elements: elems}}
+}
+
+func callTranslate(t *testing.T, vs *ViewService, bps ...*ua.BrowsePath) []*ua.BrowsePathResult {
+	t.Helper()
+	resp, err := vs.TranslateBrowsePathsToNodeIDs(nil, &ua.TranslateBrowsePathsToNodeIDsRequest{
+		RequestHeader: &ua.RequestHeader{},
+		BrowsePaths:   bps,
+	}, 0)
+	require.NoError(t, err)
+	tr, ok := resp.(*ua.TranslateBrowsePathsToNodeIDsResponse)
+	require.True(t, ok, "expected *ua.TranslateBrowsePathsToNodeIDsResponse, got %T", resp)
+
+	// The server drops a response that it cannot encode, and the client then
+	// waits for its request timeout.
+	_, err = ua.Encode(resp)
+	require.NoError(t, err, "response must be encodable")
+
+	require.Len(t, tr.Results, len(bps))
+	return tr.Results
+}
+
+func TestTranslateBrowsePathResolvesPath(t *testing.T) {
+	vs, objects, _, leaf := translateTestServer(t)
+
+	result := callTranslate(t, vs, browsePathTo(objects, "folder", "leaf"))[0]
+	require.Equal(t, ua.StatusOK, result.StatusCode)
+	require.Len(t, result.Targets, 1)
+	require.True(t, result.Targets[0].TargetID.NodeID.Equal(leaf))
+	// The maximum Index value marks a path that was processed completely.
+	require.Equal(t, uint32(math.MaxUint32), result.Targets[0].RemainingPathIndex)
+}
+
+func TestTranslateBrowsePathResultsMatchRequestOrder(t *testing.T) {
+	vs, objects, folder, leaf := translateTestServer(t)
+
+	results := callTranslate(t, vs,
+		browsePathTo(objects, "folder", "leaf"),
+		browsePathTo(objects, "folder", "missing"),
+		browsePathTo(objects, "folder"),
+	)
+	require.Equal(t, ua.StatusOK, results[0].StatusCode)
+	require.True(t, results[0].Targets[0].TargetID.NodeID.Equal(leaf))
+	require.Equal(t, ua.StatusBadNoMatch, results[1].StatusCode)
+	require.Equal(t, ua.StatusOK, results[2].StatusCode)
+	require.True(t, results[2].Targets[0].TargetID.NodeID.Equal(folder))
+}
+
+func TestTranslateBrowsePathMatching(t *testing.T) {
+	vs, objects, folder, leaf := translateTestServer(t)
+
+	t.Run("a name that does not exist is BadNoMatch with no targets", func(t *testing.T) {
+		result := callTranslate(t, vs, browsePathTo(objects, "folder", "missing"))[0]
+		require.Equal(t, ua.StatusBadNoMatch, result.StatusCode)
+		require.Empty(t, result.Targets)
+	})
+
+	t.Run("the namespace index of the name has to match", func(t *testing.T) {
+		bp := browsePathTo(objects, "folder")
+		bp.RelativePath.Elements[0].TargetName.NamespaceIndex = 0
+		require.Equal(t, ua.StatusBadNoMatch, callTranslate(t, vs, bp)[0].StatusCode)
+	})
+
+	t.Run("a reference type without subtypes matches only itself", func(t *testing.T) {
+		bp := browsePathTo(objects, "folder")
+		bp.RelativePath.Elements[0].IncludeSubtypes = false
+		require.Equal(t, ua.StatusBadNoMatch, callTranslate(t, vs, bp)[0].StatusCode)
+
+		bp.RelativePath.Elements[0].ReferenceTypeID = ua.NewNumericNodeID(0, id.HasComponent)
+		require.Equal(t, ua.StatusOK, callTranslate(t, vs, bp)[0].StatusCode)
+	})
+
+	t.Run("a null reference type follows every reference", func(t *testing.T) {
+		for _, refType := range []*ua.NodeID{nil, ua.NewTwoByteNodeID(0)} {
+			bp := browsePathTo(objects, "folder")
+			bp.RelativePath.Elements[0].ReferenceTypeID = refType
+			bp.RelativePath.Elements[0].IncludeSubtypes = false
+			result := callTranslate(t, vs, bp)[0]
+			require.Equal(t, ua.StatusOK, result.StatusCode)
+			require.True(t, result.Targets[0].TargetID.NodeID.Equal(folder))
+		}
+	})
+
+	t.Run("an inverse element follows inverse references", func(t *testing.T) {
+		bp := browsePathTo(leaf, "folder")
+		require.Equal(t, ua.StatusBadNoMatch, callTranslate(t, vs, bp)[0].StatusCode)
+
+		bp.RelativePath.Elements[0].IsInverse = true
+		result := callTranslate(t, vs, bp)[0]
+		require.Equal(t, ua.StatusOK, result.StatusCode)
+		require.Len(t, result.Targets, 1)
+		require.True(t, result.Targets[0].TargetID.NodeID.Equal(folder))
+	})
+
+	t.Run("a target that two routes reach is returned once", func(t *testing.T) {
+		result := callTranslate(t, vs, browsePathTo(objects, "twin"))[0]
+		require.Equal(t, ua.StatusOK, result.StatusCode)
+		require.Len(t, result.Targets, 2, "both nodes named twin match")
+
+		result = callTranslate(t, vs, browsePathTo(objects, "twin", "shared"))[0]
+		require.Equal(t, ua.StatusOK, result.StatusCode)
+		require.Len(t, result.Targets, 1)
+	})
+}
+
+func TestTranslateBrowsePathOperationErrors(t *testing.T) {
+	vs, objects, _, _ := translateTestServer(t)
+
+	t.Run("no starting node", func(t *testing.T) {
+		bp := browsePathTo(nil, "folder")
+		require.Equal(t, ua.StatusBadNodeIDInvalid, callTranslate(t, vs, bp)[0].StatusCode)
+	})
+
+	t.Run("unknown starting node", func(t *testing.T) {
+		bp := browsePathTo(ua.NewStringNodeID(1, "missing"), "folder")
+		require.Equal(t, ua.StatusBadNodeIDUnknown, callTranslate(t, vs, bp)[0].StatusCode)
+	})
+
+	t.Run("starting node in a namespace the server does not have", func(t *testing.T) {
+		bp := browsePathTo(ua.NewStringNodeID(99, "missing"), "folder")
+		require.Equal(t, ua.StatusBadNodeIDUnknown, callTranslate(t, vs, bp)[0].StatusCode)
+	})
+
+	t.Run("empty path", func(t *testing.T) {
+		require.Equal(t, ua.StatusBadNothingToDo, callTranslate(t, vs, browsePathTo(objects))[0].StatusCode)
+		bp := &ua.BrowsePath{StartingNode: objects}
+		require.Equal(t, ua.StatusBadNothingToDo, callTranslate(t, vs, bp)[0].StatusCode)
+	})
+
+	t.Run("an element without a target name", func(t *testing.T) {
+		for _, name := range []*ua.QualifiedName{nil, {}, {NamespaceIndex: 1}} {
+			last := browsePathTo(objects, "folder", "leaf")
+			last.RelativePath.Elements[1].TargetName = name
+			require.Equal(t, ua.StatusBadBrowseNameInvalid, callTranslate(t, vs, last)[0].StatusCode)
+
+			first := browsePathTo(objects, "folder", "leaf")
+			first.RelativePath.Elements[0].TargetName = name
+			require.Equal(t, ua.StatusBadBrowseNameInvalid, callTranslate(t, vs, first)[0].StatusCode)
+		}
+	})
+}
+
+func TestTranslateBrowsePathsWithoutPathsIsAServiceFault(t *testing.T) {
+	vs, _, _, _ := translateTestServer(t)
+
+	resp, err := vs.TranslateBrowsePathsToNodeIDs(nil, &ua.TranslateBrowsePathsToNodeIDsRequest{
+		RequestHeader: &ua.RequestHeader{RequestHandle: 7},
+	}, 0)
+	require.NoError(t, err)
+	fault, ok := resp.(*ua.ServiceFault)
+	require.True(t, ok, "expected *ua.ServiceFault, got %T", resp)
+	require.Equal(t, ua.StatusBadNothingToDo, fault.ResponseHeader.ServiceResult)
+	require.Equal(t, uint32(7), fault.ResponseHeader.RequestHandle)
+}
+
+// TestTranslateBrowsePathInMapNamespace resolves a tag of a MapNamespace from
+// the Objects folder of that namespace. A MapNamespace has no Node objects, so
+// the path can only be followed through its Browse.
+func TestTranslateBrowsePathInMapNamespace(t *testing.T) {
+	vs, objects := mapBrowseTestServer(t, 3)
+
+	bp := &ua.BrowsePath{
+		StartingNode: objects,
+		RelativePath: &ua.RelativePath{Elements: []*ua.RelativePathElement{{
+			ReferenceTypeID: ua.NewNumericNodeID(0, id.HierarchicalReferences),
+			IncludeSubtypes: true,
+			TargetName:      &ua.QualifiedName{NamespaceIndex: objects.Namespace(), Name: "tag0001"},
+		}}},
+	}
+	result := callTranslate(t, vs, bp)[0]
+	require.Equal(t, ua.StatusOK, result.StatusCode)
+	require.Len(t, result.Targets, 1)
+	require.True(t, result.Targets[0].TargetID.NodeID.Equal(ua.NewStringNodeID(objects.Namespace(), "tag0001")))
+
+	bp.RelativePath.Elements[0].TargetName.Name = "missing"
+	require.Equal(t, ua.StatusBadNoMatch, callTranslate(t, vs, bp)[0].StatusCode)
 }

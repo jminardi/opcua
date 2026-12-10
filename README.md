@@ -235,7 +235,7 @@ Here is the current set of supported services. For low-level access use the clie
 |                             | DeleteReferences              |        |        |              |
 | View Service Set            | Browse                        | Yes    | Yes    |              |
 |                             | BrowseNext                    | Yes    |        |              |
-|                             | TranslateBrowsePathsToNodeIds |        |        |              |
+|                             | TranslateBrowsePathsToNodeIds |        | Yes    |              |
 |                             | RegisterNodes                 | Yes    |        |              |
 |                             | UnregisterNodes               | Yes    |        |              |
 | Query Service Set           | QueryFirst                    |        |        |              |

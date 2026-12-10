@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/binary"
+	"math"
 	"slices"
 	"time"
 
@@ -260,7 +261,7 @@ func (s *ViewService) BrowseNext(sc *uasc.SecureChannel, r ua.Request, reqID uin
 	return resp, nil
 }
 
-// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.8.4
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.9.4
 func (s *ViewService) TranslateBrowsePathsToNodeIDs(sc *uasc.SecureChannel, r ua.Request, reqID uint32) (ua.Response, error) {
 	if s.srv.cfg.logger != nil {
 		s.srv.cfg.logger.Debug("Handling %T", r)
@@ -270,7 +271,123 @@ func (s *ViewService) TranslateBrowsePathsToNodeIDs(sc *uasc.SecureChannel, r ua
 	if err != nil {
 		return nil, err
 	}
-	return serviceUnsupported(req.RequestHeader), nil
+
+	// An empty list is a service-level error (OPC 10000-4 5.9.4.3).
+	if len(req.BrowsePaths) == 0 {
+		return &ua.ServiceFault{
+			ResponseHeader: responseHeader(req.RequestHeader.RequestHandle, ua.StatusBadNothingToDo),
+		}, nil
+	}
+
+	results := make([]*ua.BrowsePathResult, len(req.BrowsePaths))
+	for i, bp := range req.BrowsePaths {
+		results[i] = s.translateBrowsePath(bp)
+	}
+
+	return &ua.TranslateBrowsePathsToNodeIDsResponse{
+		ResponseHeader: responseHeader(req.RequestHeader.RequestHandle, ua.StatusOK),
+		Results:        results,
+	}, nil
+}
+
+// translateBrowsePath follows one RelativePath from its starting node and
+// returns the nodes it ends on (OPC 10000-4 5.9.4.2).
+//
+// Each element is resolved through the Browse of the namespace that owns the
+// node, so the walk sees the references a client sees when it browses, in
+// every kind of namespace. A reference matches an element when Browse returns
+// it for the element's reference type, subtype flag and direction, and its
+// BrowseName equals the element's TargetName.
+func (s *ViewService) translateBrowsePath(bp *ua.BrowsePath) *ua.BrowsePathResult {
+	if bp == nil || bp.StartingNode == nil {
+		return &ua.BrowsePathResult{StatusCode: ua.StatusBadNodeIDInvalid}
+	}
+	if bp.RelativePath == nil || len(bp.RelativePath.Elements) == 0 {
+		return &ua.BrowsePathResult{StatusCode: ua.StatusBadNothingToDo}
+	}
+	// RelativePath lets the last element leave TargetName empty, but this
+	// service does not: every element needs one.
+	for _, elem := range bp.RelativePath.Elements {
+		if elem == nil || elem.TargetName == nil || elem.TargetName.Name == "" {
+			return &ua.BrowsePathResult{StatusCode: ua.StatusBadBrowseNameInvalid}
+		}
+	}
+
+	// One element can match several targets, so the walk carries a set of
+	// nodes from one element to the next.
+	frontier := []*ua.NodeID{bp.StartingNode}
+
+	for i, elem := range bp.RelativePath.Elements {
+		bd := &ua.BrowseDescription{
+			BrowseDirection: ua.BrowseDirectionForward,
+			// A null ReferenceTypeID follows every reference type.
+			ReferenceTypeID: ua.NewTwoByteNodeID(0),
+			IncludeSubtypes: elem.IncludeSubtypes,
+			ResultMask:      uint32(ua.BrowseResultMaskAll),
+		}
+		if elem.IsInverse {
+			bd.BrowseDirection = ua.BrowseDirectionInverse
+		}
+		if elem.ReferenceTypeID != nil {
+			bd.ReferenceTypeID = elem.ReferenceTypeID
+		}
+
+		var next []*ua.NodeID
+		// A node that several references reach is followed once. Otherwise the
+		// result repeats a target once for every route to it.
+		seen := make(map[string]bool)
+		for _, nid := range frontier {
+			var res *ua.BrowseResult
+			if ns, err := s.srv.Namespace(int(nid.Namespace())); err == nil {
+				d := *bd
+				d.NodeID = nid
+				res = ns.Browse(&d)
+			}
+			if i == 0 {
+				// The first element browses the starting node, so a failure
+				// here is the status of the starting node.
+				if res == nil {
+					return &ua.BrowsePathResult{StatusCode: ua.StatusBadNodeIDUnknown}
+				}
+				if res.StatusCode != ua.StatusGood {
+					return &ua.BrowsePathResult{StatusCode: res.StatusCode}
+				}
+			}
+			if res == nil {
+				continue
+			}
+			for _, ref := range res.References {
+				if ref == nil || ref.NodeID == nil || ref.NodeID.NodeID == nil || ref.BrowseName == nil {
+					continue
+				}
+				if ref.BrowseName.Name != elem.TargetName.Name ||
+					ref.BrowseName.NamespaceIndex != elem.TargetName.NamespaceIndex {
+					continue
+				}
+				target := ref.NodeID.NodeID
+				if key := target.String(); !seen[key] {
+					seen[key] = true
+					next = append(next, target)
+				}
+			}
+		}
+
+		if len(next) == 0 {
+			return &ua.BrowsePathResult{StatusCode: ua.StatusBadNoMatch}
+		}
+		frontier = next
+	}
+
+	// The maximum Index value marks a target for which every element of the
+	// path was processed.
+	targets := make([]*ua.BrowsePathTarget, 0, len(frontier))
+	for _, nid := range frontier {
+		targets = append(targets, &ua.BrowsePathTarget{
+			TargetID:           ua.NewExpandedNodeID(nid, "", 0),
+			RemainingPathIndex: math.MaxUint32,
+		})
+	}
+	return &ua.BrowsePathResult{StatusCode: ua.StatusOK, Targets: targets}
 }
 
 // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.8.5
