@@ -3,7 +3,6 @@ package server
 import (
 	"crypto/rand"
 	"log"
-	"strings"
 	"time"
 
 	"github.com/gopcua/opcua/ua"
@@ -59,16 +58,6 @@ func (s *SessionService) CreateSession(sc *uasc.SecureChannel, r ua.Request, req
 		return nil, ua.StatusBadInternalError
 	}
 
-	matching_endpoints := make([]*ua.EndpointDescription, 0)
-	reqTrimmedURL, _ := strings.CutSuffix(req.EndpointURL, "/")
-	for i := range s.srv.endpoints {
-		ep := s.srv.endpoints[i]
-		epTrimmedURL, _ := strings.CutSuffix(ep.EndpointURL, "/")
-		if epTrimmedURL == reqTrimmedURL {
-			matching_endpoints = append(matching_endpoints, ep)
-		}
-	}
-
 	response := &ua.CreateSessionResponse{
 		ResponseHeader:        responseHeader(req.RequestHeader.RequestHandle, ua.StatusOK),
 		SessionID:             sess.ID,
@@ -81,7 +70,7 @@ func (s *SessionService) CreateSession(sc *uasc.SecureChannel, r ua.Request, req
 		},
 		ServerCertificate: s.srv.cfg.certificate,
 		ServerNonce:       nonce,
-		ServerEndpoints:   matching_endpoints,
+		ServerEndpoints:   s.srv.endpointsFor(req.EndpointURL),
 	}
 
 	return response, nil
