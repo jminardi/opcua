@@ -142,6 +142,7 @@ func (s *SubscriptionService) CreateSubscription(sc *uasc.SecureChannel, r ua.Re
 	sub.RevisedPublishingInterval = revisePublishingInterval(req.RequestedPublishingInterval)
 	sub.RevisedLifetimeCount = req.RequestedLifetimeCount
 	sub.RevisedMaxKeepAliveCount = req.RequestedMaxKeepAliveCount
+	sub.MaxNotificationsPerPublish = revisedMaxNotifications(req.MaxNotificationsPerPublish)
 
 	s.Subs[newsubid] = sub
 	sub.running = true
@@ -371,8 +372,11 @@ type Subscription struct {
 	RevisedPublishingInterval float64
 	RevisedLifetimeCount      uint32
 	RevisedMaxKeepAliveCount  uint32
-	Channel                   *uasc.SecureChannel
-	SequenceID                uint32
+	// MaxNotificationsPerPublish is the largest number of notifications in
+	// one publish response, as revisedMaxNotifications revised it.
+	MaxNotificationsPerPublish uint32
+	Channel                    *uasc.SecureChannel
+	SequenceID                 uint32
 	//SeqNums                   map[uint32]struct{}
 	T *time.Ticker
 
@@ -400,6 +404,72 @@ func (s *Subscription) Update(req *ua.ModifySubscriptionRequest) {
 	s.RevisedPublishingInterval = revisePublishingInterval(req.RequestedPublishingInterval)
 	s.RevisedLifetimeCount = req.RequestedLifetimeCount
 	s.RevisedMaxKeepAliveCount = req.RequestedMaxKeepAliveCount
+	s.MaxNotificationsPerPublish = revisedMaxNotifications(req.MaxNotificationsPerPublish)
+}
+
+// DefaultMaxNotificationsPerPublish is the largest number of notifications
+// the server puts in one publish response. It applies when the client sets
+// no limit, which it does with zero, or a larger one.
+const DefaultMaxNotificationsPerPublish = 10000
+
+// revisedMaxNotifications returns the number of notifications per publish
+// response the server uses for a client's maxNotificationsPerPublish, where
+// zero means the client sets no limit (Part 4 §5.14.2.2).
+func revisedMaxNotifications(requested uint32) uint32 {
+	if requested == 0 || requested > DefaultMaxNotificationsPerPublish {
+		return DefaultMaxNotificationsPerPublish
+	}
+	return requested
+}
+
+// notificationQueue holds the notifications waiting to be published, at most
+// one per monitored item: a newer value replaces the queued one in place.
+// Items leave in the order they were first queued, so that an item is not
+// delayed behind later ones when the queue is sent over several publish
+// responses.
+type notificationQueue struct {
+	items []*ua.MonitoredItemNotification
+	index map[uint32]int // ClientHandle -> position in items
+}
+
+func newNotificationQueue() *notificationQueue {
+	return &notificationQueue{index: make(map[uint32]int)}
+}
+
+func (q *notificationQueue) Len() int { return len(q.items) }
+
+// Add queues n, or replaces the queued notification of the same item.
+func (q *notificationQueue) Add(n *ua.MonitoredItemNotification) {
+	if i, ok := q.index[n.ClientHandle]; ok {
+		q.items[i] = n
+		return
+	}
+	q.index[n.ClientHandle] = len(q.items)
+	q.items = append(q.items, n)
+}
+
+// Peek returns the first n queued notifications without removing them.
+func (q *notificationQueue) Peek(n int) []*ua.MonitoredItemNotification {
+	if n > len(q.items) {
+		n = len(q.items)
+	}
+	return q.items[:n]
+}
+
+// Drop removes the first n queued notifications.
+func (q *notificationQueue) Drop(n int) {
+	if n > len(q.items) {
+		n = len(q.items)
+	}
+	for _, it := range q.items[:n] {
+		delete(q.index, it.ClientHandle)
+	}
+	rest := make([]*ua.MonitoredItemNotification, len(q.items)-n)
+	copy(rest, q.items[n:])
+	q.items = rest
+	for i, it := range q.items {
+		q.index[it.ClientHandle] = i
+	}
 }
 
 func (s *Subscription) Start() {
@@ -465,23 +535,29 @@ func (s *Subscription) run() {
 	// get a publish request, we'll continue to count intervals without a publish request.
 	//
 	// In L0 and L2, If we get to the lifetime count without a publish request, we'll kill the subscription.
+	//
+	// One publish response carries at most MaxNotificationsPerPublish notifications. The notifications that do
+	// not fit stay queued, the response sets MoreNotifications, and the loop skips L0: the next publish request
+	// is answered without waiting for the publishing interval (Part 4 §5.14.1.2).
 
-	// notifications collected for the next publish response. The queue is only
-	// reset after a response was actually sent: if the send fails the data is
-	// kept for the next publish request.
-	publishQueue := make(map[uint32]*ua.MonitoredItemNotification)
+	// notifications collected for the next publish responses. A notification
+	// only leaves the queue after a response that carries it was sent: if
+	// the send fails it is kept for the next publish request.
+	publishQueue := newNotificationQueue()
+	// moreNotifications is true when the last response left notifications queued.
+	moreNotifications := false
 	for {
 
 		// Collect notifications until our publication interval is ready
 	L0:
-		for {
+		for !moreNotifications {
 			select {
 			case <-s.shutdown:
 				return
 			case newNotification := <-s.NotifyChannel:
-				publishQueue[newNotification.ClientHandle] = newNotification
+				publishQueue.Add(newNotification)
 			case <-s.T.C:
-				if len(publishQueue) == 0 {
+				if publishQueue.Len() == 0 {
 					// nothing to publish, increment the keepalive counter and send a keepalive if it
 					// has been enough intervals.
 					keepalive_counter++
@@ -527,7 +603,7 @@ func (s *Subscription) run() {
 				// once we get a publish request, we should move on to publish them back
 				break L2
 			case newNotification := <-s.NotifyChannel:
-				publishQueue[newNotification.ClientHandle] = newNotification
+				publishQueue.Add(newNotification)
 
 			case <-s.T.C:
 				// we had another tick without a publish request.
@@ -551,70 +627,77 @@ func (s *Subscription) run() {
 		if s.srv.srv.cfg.logger != nil {
 			s.srv.srv.cfg.logger.Debug("Got publish req on sub #%d.  Sequence %d", s.ID, s.SequenceID)
 		}
-		// then get all the tags and send them back to the client
+		// then get the tags and send them back to the client
 
 		//for x := range pubreq.Req.SubscriptionAcknowledgements {
 		//a := pubreq.Req.SubscriptionAcknowledgements[x]
 		//delete(s.SeqNums, a.SequenceNumber)
 		//}
 
-		final_items := make([]*ua.MonitoredItemNotification, len(publishQueue))
-		i := 0
-		for k := range publishQueue {
-			final_items[i] = publishQueue[k]
-			i++
-		}
-
-		dcn := ua.DataChangeNotification{
-			MonitoredItems:  final_items,
-			DiagnosticInfos: []*ua.DiagnosticInfo{},
-		}
-		eo := make([]*ua.ExtensionObject, 1)
-		eo[0] = ua.NewExtensionObject(&dcn)
-		eo[0].UpdateMask()
-
-		msg := ua.NotificationMessage{
-			SequenceNumber:   s.SequenceID,
-			PublishTime:      time.Now(),
-			NotificationData: eo,
-		}
-		//s.SeqNums[s.SequenceID] = struct{}{}
-
-		response := &ua.PublishResponse{
-			ResponseHeader: &ua.ResponseHeader{
-				Timestamp:          time.Now(),
-				RequestHandle:      pubreq.Req.RequestHeader.RequestHandle,
-				ServiceResult:      ua.StatusOK,
-				ServiceDiagnostics: &ua.DiagnosticInfo{},
-				StringTable:        []string{},
-				AdditionalHeader:   ua.NewExtensionObject(nil),
-			},
-			SubscriptionID:           s.ID,
-			MoreNotifications:        false,
-			NotificationMessage:      &msg,
-			AvailableSequenceNumbers: []uint32{}, // an empty array indicates taht we don't support retransmission of messages
-			Results:                  []ua.StatusCode{},
-			DiagnosticInfos:          []*ua.DiagnosticInfo{},
-		}
-		if err := s.channelFor(pubreq).SendResponseWithContext(context.Background(), pubreq.ID, response); err != nil {
+		// Send the first queued notifications, as many as one response may carry.
+		batch := publishQueue.Peek(int(revisedMaxNotifications(s.MaxNotificationsPerPublish)))
+		more := publishQueue.Len() > len(batch)
+		if err := s.channelFor(pubreq).SendResponseWithContext(context.Background(), pubreq.ID, s.dataChangeResponse(pubreq, batch, more)); err != nil {
 			// The channel of this publish request is gone (the client reconnected
 			// or went away). Keep the notifications and their sequence number for
 			// the next publish request, so the client sees no gap; the
 			// subscription only expires via the lifetime counter.
-			s.SequenceID--
-			if s.SequenceID == 0 {
-				s.SequenceID = ^uint32(0)
-			}
+			s.rollbackSequenceID()
 			if s.srv.srv.cfg.logger != nil {
 				s.srv.srv.cfg.logger.Warn("problem sending publish response for subscription #%d: %v", s.ID, err)
 			}
 			continue
 		}
 		if s.srv.srv.cfg.logger != nil {
-			s.srv.srv.cfg.logger.Debug("Published %d items OK for %d", len(publishQueue), s.ID)
+			s.srv.srv.cfg.logger.Debug("Published %d items OK for %d, %d still queued", len(batch), s.ID, publishQueue.Len()-len(batch))
 		}
-		publishQueue = make(map[uint32]*ua.MonitoredItemNotification)
+		publishQueue.Drop(len(batch))
+		moreNotifications = more
 		// wait till we've got a publish request.
+	}
+}
+
+// rollbackSequenceID takes back the sequence number of a notification
+// message that was not sent, so that the next one uses it.
+func (s *Subscription) rollbackSequenceID() {
+	s.SequenceID--
+	if s.SequenceID == 0 {
+		s.SequenceID = ^uint32(0)
+	}
+}
+
+// dataChangeResponse returns the publish response to pubreq that carries
+// items under the subscription's current sequence number.
+func (s *Subscription) dataChangeResponse(pubreq PubReq, items []*ua.MonitoredItemNotification, more bool) *ua.PublishResponse {
+	dcn := ua.DataChangeNotification{
+		MonitoredItems:  items,
+		DiagnosticInfos: []*ua.DiagnosticInfo{},
+	}
+	eo := make([]*ua.ExtensionObject, 1)
+	eo[0] = ua.NewExtensionObject(&dcn)
+	eo[0].UpdateMask()
+
+	//s.SeqNums[s.SequenceID] = struct{}{}
+
+	return &ua.PublishResponse{
+		ResponseHeader: &ua.ResponseHeader{
+			Timestamp:          time.Now(),
+			RequestHandle:      pubreq.Req.RequestHeader.RequestHandle,
+			ServiceResult:      ua.StatusOK,
+			ServiceDiagnostics: &ua.DiagnosticInfo{},
+			StringTable:        []string{},
+			AdditionalHeader:   ua.NewExtensionObject(nil),
+		},
+		SubscriptionID:    s.ID,
+		MoreNotifications: more,
+		NotificationMessage: &ua.NotificationMessage{
+			SequenceNumber:   s.SequenceID,
+			PublishTime:      time.Now(),
+			NotificationData: eo,
+		},
+		AvailableSequenceNumbers: []uint32{}, // an empty array indicates taht we don't support retransmission of messages
+		Results:                  []ua.StatusCode{},
+		DiagnosticInfos:          []*ua.DiagnosticInfo{},
 	}
 }
 
