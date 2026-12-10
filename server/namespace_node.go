@@ -172,6 +172,16 @@ func (as *NodeNameSpace) Attribute(id *ua.NodeID, attr ua.AttributeID) *ua.DataV
 		}
 
 		return errorDataValueWithStatus(ua.StatusBadTypeMismatch)
+	case ua.AttributeIDArrayDimensions:
+		a, err = n.Attribute(attr)
+		if err != nil && n.NodeClass() == ua.NodeClassVariable {
+			return defaultArrayDimensions(n)
+		}
+	case ua.AttributeIDAccessLevelEx:
+		a, err = n.Attribute(attr)
+		if err != nil && n.NodeClass() == ua.NodeClassVariable {
+			return defaultAccessLevelEx(n)
+		}
 	default:
 		a, err = n.Attribute(attr)
 	}
@@ -180,6 +190,44 @@ func (as *NodeNameSpace) Attribute(id *ua.NodeID, attr ua.AttributeID) *ua.DataV
 		return errorDataValueWithStatus(ua.StatusBadAttributeIDInvalid)
 	}
 	return a.Value
+}
+
+// defaultArrayDimensions answers a read of ArrayDimensions for a Variable
+// that does not set the attribute. OPC UA Part 3 §5.6.2: the attribute is
+// optional, it "shall be null if the Value is not an array", it has one
+// element per dimension of the Value, and an element is 0 if the maximum
+// length of that dimension is unknown.
+func defaultArrayDimensions(n *Node) *ua.DataValue {
+	val, err := n.Attribute(ua.AttributeIDValue)
+	if err == nil && val.Value != nil && val.Value.Value != nil && val.Value.Value.Has(ua.VariantArrayValues) {
+		dims := 1
+		if val.Value.Value.Has(ua.VariantArrayDimensions) {
+			dims = len(val.Value.Value.ArrayDimensions())
+		}
+		return DataValueFromValue(make([]uint32, dims))
+	}
+	return &ua.DataValue{
+		EncodingMask:    ua.DataValueServerTimestamp,
+		ServerTimestamp: time.Now(),
+	}
+}
+
+// defaultAccessLevelEx answers a read of AccessLevelEx for a Variable that
+// does not set the attribute. OPC UA Part 3 §5.6.2: the attribute carries
+// the 8 bits of AccessLevel as its first 8 bits. The answer is the
+// AccessLevel of the node with no extended bit set. A node without an
+// AccessLevel is readable and writable (see Node.Access), so both bits are
+// reported for it.
+func defaultAccessLevelEx(n *Node) *ua.DataValue {
+	al, err := n.Attribute(ua.AttributeIDAccessLevel)
+	if err != nil {
+		return DataValueFromValue(uint32(ua.AccessLevelTypeCurrentRead | ua.AccessLevelTypeCurrentWrite))
+	}
+	var level uint8
+	if al.Value != nil && al.Value.Value != nil {
+		level, _ = al.Value.Value.Value().(uint8)
+	}
+	return DataValueFromValue(uint32(level))
 }
 
 func (as *NodeNameSpace) Node(id *ua.NodeID) *Node {
