@@ -72,18 +72,40 @@ type serverConfig struct {
 	logger Logger
 }
 
+// capabilities holds the defaults that the server publishes under
+// Server.ServerCapabilities. The limits are advertised to clients and are not
+// enforced on incoming requests.
 var capabilities = ServerCapabilities{
+	MaxBrowseContinuationPoints: 0,
 	OperationalLimits: OperationalLimits{
-		MaxNodesPerRead: 32,
+		MaxNodesPerRead:          32,
+		MaxNodesPerWrite:         32,
+		MaxNodesPerBrowse:        32,
+		MaxNodesPerRegisterNodes: 32,
+		MaxMonitoredItemsPerCall: 32,
 	},
 }
 
 type ServerCapabilities struct {
+	// MaxBrowseContinuationPoints is the number of Browse continuation
+	// points a session may hold open. Zero means the server does not
+	// restrict the number (OPC 10000-5 §6.3.2). Continuation points here
+	// encode the resume position and hold no server state, so zero is the
+	// accurate value.
+	MaxBrowseContinuationPoints uint16
+
 	OperationalLimits OperationalLimits
 }
 
+// OperationalLimits holds the properties of
+// Server.ServerCapabilities.OperationLimits. A limit that is published
+// shall be non-zero (OPC 10000-5 §6.3.11).
 type OperationalLimits struct {
-	MaxNodesPerRead uint32
+	MaxNodesPerRead          uint32
+	MaxNodesPerWrite         uint32
+	MaxNodesPerBrowse        uint32
+	MaxNodesPerRegisterNodes uint32
+	MaxMonitoredItemsPerCall uint32
 }
 
 type authMode struct {

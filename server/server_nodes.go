@@ -39,18 +39,46 @@ func NamespacesNode(s *Server) *Node {
 	)
 }
 
+// ServerCapabilitiesNodes returns the Server.ServerCapabilities properties
+// that the server answers with a value. A client reads them to decide how to
+// use the server: MaxBrowseContinuationPoints before it relies on BrowseNext,
+// and the operation limits to size its requests.
+//
+// A limit is published only for a service the server implements, so that the
+// node does not suggest a service that answers BadServiceUnsupported.
+//
+// The standard node set already defines these nodes and the references to
+// them. The nodes returned here replace the imported ones, so they add no
+// reference of their own.
 func ServerCapabilitiesNodes(s *Server) []*Node {
-	var nodes []*Node
-	nodes = append(nodes, NewNode(
-		ua.NewNumericNodeID(0, id.Server_ServerCapabilities_OperationLimits_MaxNodesPerRead),
-		map[ua.AttributeID]*ua.DataValue{
-			ua.AttributeIDBrowseName: DataValueFromValue(attrs.BrowseName("MaxNodesPerRead")),
-			ua.AttributeIDNodeClass:  DataValueFromValue(uint32(ua.NodeClassVariable)),
-		},
-		nil,
-		func() *ua.DataValue { return DataValueFromValue(s.cfg.cap.OperationalLimits.MaxNodesPerRead) },
-	))
-	return nodes
+	capNode := func(nodeID uint32, browseName string, read func() *ua.DataValue) *Node {
+		return NewNode(
+			ua.NewNumericNodeID(0, nodeID),
+			map[ua.AttributeID]*ua.DataValue{
+				ua.AttributeIDBrowseName: DataValueFromValue(attrs.BrowseName(browseName)),
+				ua.AttributeIDNodeClass:  DataValueFromValue(uint32(ua.NodeClassVariable)),
+			},
+			nil,
+			read,
+		)
+	}
+
+	limits := func() *OperationalLimits { return &s.cfg.cap.OperationalLimits }
+
+	return []*Node{
+		capNode(id.Server_ServerCapabilities_MaxBrowseContinuationPoints, "MaxBrowseContinuationPoints",
+			func() *ua.DataValue { return DataValueFromValue(s.cfg.cap.MaxBrowseContinuationPoints) }),
+		capNode(id.Server_ServerCapabilities_OperationLimits_MaxNodesPerRead, "MaxNodesPerRead",
+			func() *ua.DataValue { return DataValueFromValue(limits().MaxNodesPerRead) }),
+		capNode(id.Server_ServerCapabilities_OperationLimits_MaxNodesPerWrite, "MaxNodesPerWrite",
+			func() *ua.DataValue { return DataValueFromValue(limits().MaxNodesPerWrite) }),
+		capNode(id.Server_ServerCapabilities_OperationLimits_MaxNodesPerBrowse, "MaxNodesPerBrowse",
+			func() *ua.DataValue { return DataValueFromValue(limits().MaxNodesPerBrowse) }),
+		capNode(id.Server_ServerCapabilities_OperationLimits_MaxNodesPerRegisterNodes, "MaxNodesPerRegisterNodes",
+			func() *ua.DataValue { return DataValueFromValue(limits().MaxNodesPerRegisterNodes) }),
+		capNode(id.Server_ServerCapabilities_OperationLimits_MaxMonitoredItemsPerCall, "MaxMonitoredItemsPerCall",
+			func() *ua.DataValue { return DataValueFromValue(limits().MaxMonitoredItemsPerCall) }),
+	}
 }
 
 func RootNode() *Node {
@@ -230,13 +258,30 @@ func ServerStatusNodes(s *Server, ServerNode *Node) []*Node {
 		func() *ua.DataValue { return DataValueFromValue(int32(0)) },
 	)
 
+	// ServiceLevel reports the server's ability to provide its data, and
+	// 200 to 255 is the Healthy sub-range (OPC 10000-4 §6.6.2.4.2). The
+	// server has no degraded state to report, so the value is fixed at 255.
+	serviceLevel := NewNode(
+		ua.NewNumericNodeID(0, id.Server_ServiceLevel),
+		map[ua.AttributeID]*ua.DataValue{
+			ua.AttributeIDBrowseName: DataValueFromValue(attrs.BrowseName("ServiceLevel")),
+			ua.AttributeIDNodeClass:  DataValueFromValue(uint32(ua.NodeClassVariable)),
+		},
+		nil,
+		func() *ua.DataValue { return DataValueFromValue(byte(255)) },
+	)
+
 	nodes := []*Node{sState, mName, pName, pURI, sVersion, bNumber, bDate, timeStart, timeCurrent, bInfo, sTillShutdown, sReason}
 	for i := range nodes {
 		sStatus.AddRef(nodes[i], id.HasComponent, true)
 	}
 	ServerNode.AddRef(sStatus, id.HasComponent, true)
 
-	nodes = append(nodes, sStatus)
+	// ServiceLevel is a property of Server and not of ServerStatus, so it
+	// is not part of the loop above. The standard node set already holds
+	// the reference from Server to it, and another reference would list
+	// it again in a Browse of Server.
+	nodes = append(nodes, sStatus, serviceLevel)
 
 	return nodes
 }
