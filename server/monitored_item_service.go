@@ -151,11 +151,10 @@ type MonitoredItem struct {
 }
 
 // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.2
-// TODO: per-item results are never validated; every item is accepted with
-// StatusOK whether or not the node exists. Part 4 §5.13.2.4 (Table 65) defines
-// operation-level result codes such as Bad_NodeIdUnknown. Once implemented,
-// client failure-mode tests (e.g. a rejected item during subscription
-// recreation) could run against this server instead of an integration fixture.
+// TODO: of the operation-level result codes in Part 4 §5.13.2.4 (Table 65)
+// only Bad_NodeIdUnknown and Bad_NodeIdInvalid are implemented. The attribute
+// is not validated: an item on an attribute its node does not have is accepted
+// with StatusOK and never delivers a value.
 func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua.Request, reqID uint32) (ua.Response, error) {
 	if s.SubService.srv.cfg.logger != nil {
 		s.SubService.srv.cfg.logger.Debug("Handling %T", r)
@@ -196,6 +195,15 @@ func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua
 
 	for i := range req.ItemsToCreate {
 		itemreq := req.ItemsToCreate[i]
+
+		if status := s.nodeStatus(itemreq.ItemToMonitor); status != ua.StatusOK {
+			res[i] = &ua.MonitoredItemCreateResult{
+				StatusCode:   status,
+				FilterResult: ua.NewExtensionObject(nil),
+			}
+			continue
+		}
+
 		nodeid := itemreq.ItemToMonitor.NodeID
 		item := MonitoredItem{
 			ID:  s.NextID(),
@@ -253,6 +261,30 @@ func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua
 
 	return resp, nil
 
+}
+
+// nodeStatus reports whether the server has the node an item asks to monitor.
+// It returns StatusOK for a node that exists and the per-item result of
+// Part 4 §5.13.2.4 otherwise.
+//
+// The namespace is asked for the Value attribute instead of the node itself,
+// because a namespace does not have to keep Node objects: MapNamespace.Node
+// always returns nil. Bad_NodeIdUnknown and Bad_NodeIdInvalid are the two
+// answers a namespace gives for a node it does not have. Any other status,
+// such as Bad_AttributeIdInvalid for an Object, comes from a node that exists.
+func (s *MonitoredItemService) nodeStatus(item *ua.ReadValueID) ua.StatusCode {
+	if item == nil || item.NodeID == nil {
+		return ua.StatusBadNodeIDInvalid
+	}
+	ns, err := s.SubService.srv.Namespace(int(item.NodeID.Namespace()))
+	if err != nil {
+		return ua.StatusBadNodeIDUnknown
+	}
+	dv := ns.Attribute(item.NodeID, ua.AttributeIDValue)
+	if dv != nil && (dv.Status == ua.StatusBadNodeIDUnknown || dv.Status == ua.StatusBadNodeIDInvalid) {
+		return dv.Status
+	}
+	return ua.StatusOK
 }
 
 // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.3
