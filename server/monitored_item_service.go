@@ -128,6 +128,18 @@ func (s *MonitoredItemService) ChangeNotification(n *ua.NodeID) {
 			continue
 		}
 		dv := ns.Attribute(n, item.Req.ItemToMonitor.AttributeID)
+		// A Value item reports only what its filter calls a change from the
+		// value last queued. The first value of an item is always reported.
+		if item.Req.ItemToMonitor.AttributeID == ua.AttributeIDValue {
+			if item.reported != nil && !item.filter.changed(item.reported, dv) {
+				continue
+			}
+			if dv != nil {
+				cp := *dv
+				dv = &cp
+			}
+			item.reported = dv
+		}
 		val.Value = dv
 		item.Sub.NotifyChannel <- val
 	}
@@ -149,6 +161,12 @@ type MonitoredItem struct {
 
 	//TODO: use this
 	Mode ua.MonitoringMode
+
+	// filter decides which changes of a Value item are reported. reported
+	// is a copy of the value last queued for the client, which the next
+	// value is compared with. MonitoredItemService.Mu guards it.
+	filter   dataChangeFilter
+	reported *ua.DataValue
 }
 
 // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.2
@@ -196,10 +214,21 @@ func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua
 	for i := range req.ItemsToCreate {
 		itemreq := req.ItemsToCreate[i]
 		nodeid := itemreq.ItemToMonitor.NodeID
+
+		filter, filterStatus := parseMonitoringFilter(itemreq.RequestedParameters, itemreq.ItemToMonitor.AttributeID)
+		if filterStatus != ua.StatusOK {
+			res[i] = &ua.MonitoredItemCreateResult{
+				StatusCode:   filterStatus,
+				FilterResult: ua.NewExtensionObject(nil),
+			}
+			continue
+		}
+
 		item := MonitoredItem{
-			ID:  s.NextID(),
-			Sub: sub,
-			Req: itemreq,
+			ID:     s.NextID(),
+			Sub:    sub,
+			Req:    itemreq,
+			filter: filter,
 		}
 
 		// book keeping of the new item
