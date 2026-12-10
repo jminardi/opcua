@@ -1,7 +1,6 @@
 package server
 
 import (
-	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -177,20 +176,22 @@ func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua
 	if s.SubService.srv.cfg.logger != nil {
 		s.SubService.srv.cfg.logger.Debug("Creating monitored items for sub #%d", subID)
 	}
-	s.SubService.Mu.Lock()
-	sub, ok := s.SubService.Subs[subID]
-	s.SubService.Mu.Unlock()
-	if !ok {
-		return nil, errors.New("sub doesn't exist")
-	}
-
 	sess := s.SubService.srv.Session(req.RequestHeader)
 	if sess == nil {
 		// A token that names no session owns nothing: Bad_SessionIdInvalid.
 		return nil, ua.StatusBadSessionIDInvalid
 	}
-	if sub.Session.AuthTokenID.String() != sess.AuthTokenID.String() {
-		return nil, errors.New("not your subscription, bro")
+
+	s.SubService.Mu.Lock()
+	sub, ok := s.SubService.Subs[subID]
+	s.SubService.Mu.Unlock()
+
+	// Part 4 §5.13.2: Bad_SubscriptionIdInvalid is the service result for a
+	// subscription the request cannot use. A subscription of another session
+	// is reported like one that does not exist, so that a client cannot probe
+	// for the ids of other sessions.
+	if !ok || sub.Session.AuthTokenID.String() != sess.AuthTokenID.String() {
+		return nil, ua.StatusBadSubscriptionIDInvalid
 	}
 
 	for i := range req.ItemsToCreate {
